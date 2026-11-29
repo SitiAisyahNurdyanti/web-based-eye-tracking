@@ -2,17 +2,27 @@
 
 // Tampilan hasil test grid dalam bentuk region (peta layar mini + ringkasan).
 
+import { GAZE_MODEL_KINDS, GAZE_MODELS, type GazeModelKind } from "@/lib/eyetracking/config";
 import type { TestRegionResult } from "@/lib/gaze/testResult";
 
 type TestRegionResultViewProps = {
-  result: TestRegionResult;
+  results: Record<GazeModelKind, TestRegionResult>;
   screenW: number;
   screenH: number;
+  selected: GazeModelKind;
+  onSelect: (kind: GazeModelKind) => void;
 };
 
 const fmt = (v: number, digits = 0) => (Number.isFinite(v) ? v.toFixed(digits) : "-");
 
-export default function TestRegionResultView({ result, screenW, screenH }: TestRegionResultViewProps) {
+export default function TestRegionResultView({
+  results,
+  screenW,
+  screenH,
+  selected,
+  onSelect,
+}: TestRegionResultViewProps) {
+  const result = results[selected];
   const W = 1000;
   const H = (W * screenH) / screenW;
   const { cols, rows } = result.grid;
@@ -21,10 +31,67 @@ export default function TestRegionResultView({ result, screenW, screenH }: TestR
     <section className="mb-6 rounded-lg border border-gray-200 p-4">
       <h2 className="mb-1 text-lg font-semibold text-black">Hasil tebakan dalam bentuk region</h2>
       <p className="mb-4 text-xs text-gray-500">
-        Model Ridge (parameter terkunci) dilatih dari kalibrasi sesi ini, lalu menebak arah
-        pandangan selama test grid. Layar dibagi {cols}×{rows} region. Tebakan dianggap
-        benar jika berada di dalam kotak seukuran 1 region yang berpusat di titik target.
+        Ketiga model (parameter hasil tuning pilot study) dilatih dari kalibrasi sesi ini, lalu
+        menebak arah pandangan selama test grid. Layar dibagi {cols}×{rows} region. Tebakan
+        dianggap benar jika berada di dalam kotak seukuran 1 region yang berpusat di titik target.
       </p>
+
+      <div className="mb-4 overflow-x-auto">
+        <table className="w-full text-sm">
+          <thead>
+            <tr className="border-b text-left text-gray-500">
+              <th className="py-1.5">Model</th>
+              <th className="text-right">Titik benar</th>
+              <th className="text-right">Frame benar</th>
+              <th className="text-right">Error rata-rata</th>
+            </tr>
+          </thead>
+          <tbody>
+            {GAZE_MODEL_KINDS.map((kind) => {
+              const r = results[kind];
+              const active = kind === selected;
+              return (
+                <tr
+                  key={kind}
+                  onClick={() => onSelect(kind)}
+                  className={`cursor-pointer border-b last:border-0 ${active ? "bg-blue-50" : "hover:bg-gray-50"}`}
+                >
+                  <td className="py-1.5">
+                    <span className={`font-medium ${active ? "text-blue-700" : "text-black"}`}>
+                      {GAZE_MODELS[kind].label}
+                    </span>
+                    <span className="ml-2 text-xs text-gray-400">{GAZE_MODELS[kind].detail}</span>
+                  </td>
+                  <td className="text-right text-black">
+                    {r.points.filter((p) => p.hit).length} / {r.points.length}
+                  </td>
+                  <td className="text-right text-black">{fmt(r.frameHitPct)}%</td>
+                  <td className="text-right text-black">{fmt(r.meanErrorDeg, 2)}°</td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+
+      <div className="mb-4 flex flex-wrap items-center gap-2 text-sm">
+        <span className="text-gray-500">Tampilkan detail model:</span>
+        {GAZE_MODEL_KINDS.map((kind) => (
+          <button
+            key={kind}
+            type="button"
+            onClick={() => onSelect(kind)}
+            className={`rounded-md border px-3 py-1 ${
+              kind === selected
+                ? "border-blue-600 bg-blue-600 text-white"
+                : "border-gray-300 bg-white text-gray-700 hover:bg-gray-50"
+            }`}
+          >
+            {GAZE_MODELS[kind].label}
+          </button>
+        ))}
+        <span className="text-xs text-gray-400">(model ini juga dipakai di demo region)</span>
+      </div>
 
       <div className="mb-4 grid grid-cols-3 gap-3 text-sm">
         <div className="rounded-lg bg-gray-50 p-3">

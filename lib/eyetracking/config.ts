@@ -131,15 +131,32 @@ export const FIXATION = {
 };
 
 // MODEL GAZE DI BROWSER (demo region & hasil test grid; TIDAK mengubah data CSV)
-// Hiperparameter Ridge DIKUNCI setelah pilot study (15 November 2026), sama
-// dengan gaze-model/models/pilot_params.json: degree 1 (linear), alpha 10.
-// Hanya Ridge linear yang bisa dilatih langsung di browser (lib/gaze/ridge.ts);
-// hasilnya sudah dicek identik dengan scikit-learn.
+// Hiperparameter hasil tuning pilot study, DIKUNCI 15 November 2026, sama
+// dengan gaze-model/models/pilot_params.json. Ketiga model dilatih langsung di
+// browser dari data kalibrasi (lib/gaze/ridge.ts, svr.ts, mlp.ts) dan sudah
+// dicek terhadap scikit-learn pada 21 sesi pilot:
+//   - Ridge & SVR: prediksi identik (Ridge ~1e-14, SVR dalam toleransi solver)
+//   - MLP: error rata-rata sama (3,77°); per sesi bisa beda sedikit karena
+//     MLP tidak konveks (bobot awal sama persis dengan sklearn random_state=0)
 // Data latih = frame kalibrasi fase "fixation" + face_valid (aturan A).
-export const GAZE_MODEL = {
-  degree: 1,
-  alpha: 10,
-};
+export type GazeModelKind = "ridge" | "svr" | "mlp";
+
+export const GAZE_MODELS = {
+  ridge: { label: "Polynomial/Ridge", detail: "linear, alpha 10", degree: 1, alpha: 10 },
+  svr: { label: "SVR", detail: "RBF, C 0,3, gamma 0,005", C: 0.3, epsilon: 0.02, gamma: 0.005 },
+  mlp: {
+    label: "MLP",
+    detail: "16-8 tanh, alpha 30",
+    hiddenLayerSizes: [16, 8],
+    alpha: 30,
+    activation: "tanh",
+  },
+} as const;
+
+export const GAZE_MODEL_KINDS: GazeModelKind[] = ["ridge", "svr", "mlp"];
+
+// Model yang dipilih pertama kali (ukuran region 4x2 dipilih dengan Ridge).
+export const DEFAULT_GAZE_MODEL: GazeModelKind = "ridge";
 
 // REGION: layar dibagi kolom x baris. 4x2 dipilih dari data pilot
 // (gaze-model/pilot_study_analysis.ipynb bagian 12): grid dengan kotak

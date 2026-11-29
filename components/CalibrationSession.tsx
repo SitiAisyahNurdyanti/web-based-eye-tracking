@@ -16,7 +16,9 @@ import { usePointSequence } from "@/hooks/usePointSequence";
 import { exitFullscreen, useFullscreenGuard } from "@/hooks/useFullscreenGuard";
 
 import {
+  DEFAULT_GAZE_MODEL,
   FIXATION,
+  GAZE_MODEL_KINDS,
   GAZE_REGION,
   PHYSICAL_SETUP,
   POINT_DURATION_MS,
@@ -24,6 +26,7 @@ import {
   RANDOMIZE_ORDER,
   REQUIRE_FULLSCREEN,
   TRANSITION_MS,
+  type GazeModelKind,
 } from "@/lib/eyetracking/config";
 import { buildCalibrationCsv, downloadCsv } from "@/lib/eyetracking/csv";
 import { FixationDetector } from "@/lib/eyetracking/fixation";
@@ -95,11 +98,13 @@ export default function CalibrationSession({ layout, prefill }: CalibrationSessi
   // - kalibrasi: data latih disimpan di sessionStorage untuk test grid & demo
   // - test grid: hasil tebakan per titik dalam bentuk region
   const [gazeNote, setGazeNote] = useState<string | null>(null);
+  // Hasil test grid untuk ketiga model (Ridge, SVR, MLP); yang ditampilkan dipilih pengguna.
   const [regionResult, setRegionResult] = useState<{
-    result: TestRegionResult;
+    results: Record<GazeModelKind, TestRegionResult>;
     screenW: number;
     screenH: number;
   } | null>(null);
+  const [gazeModelKind, setGazeModelKind] = useState<GazeModelKind>(DEFAULT_GAZE_MODEL);
   const [demoHref, setDemoHref] = useState<string | null>(null);
 
   // Satu detektor fixation untuk seluruh sesi (dibuat sekali).
@@ -154,8 +159,10 @@ export default function CalibrationSession({ layout, prefill }: CalibrationSessi
     }
 
     const set = parseTrainingSet(readTrainingRaw(session.pairedSessionId));
-    const model = set ? trainGazeModel(set) : null;
-    if (!model) {
+    const models = set
+      ? GAZE_MODEL_KINDS.map((kind) => [kind, trainGazeModel(set, kind)] as const)
+      : null;
+    if (!models || models.some(([, m]) => !m)) {
       setGazeNote(
         set
           ? "Frame kalibrasi valid terlalu sedikit untuk melatih model region."
@@ -165,8 +172,12 @@ export default function CalibrationSession({ layout, prefill }: CalibrationSessi
       return;
     }
 
+    const setup = physicalSetupOf(session);
+    const results = Object.fromEntries(
+      models.map(([kind, m]) => [kind, computeTestRegionResult(logRef.current, m!, GAZE_REGION, setup)])
+    ) as Record<GazeModelKind, TestRegionResult>;
     setRegionResult({
-      result: computeTestRegionResult(logRef.current, model, GAZE_REGION, physicalSetupOf(session)),
+      results,
       screenW: session.screenW,
       screenH: session.screenH,
     });
@@ -564,10 +575,18 @@ export default function CalibrationSession({ layout, prefill }: CalibrationSessi
           onReset={resetCalibration}
           resetLabel={`Ulangi ${sessionLabel}`}
           downloaded={downloaded}
-          nextHref={(isTest ? demoHref : testGridHref) ?? undefined}
+          nextHref={(isTest ? demoHref && `${demoHref}&model=${gazeModelKind}` : testGridHref) ?? undefined}
           nextLabel={isTest ? "Coba Demo Region" : "Lanjut ke Test Grid"}
         >
-          {regionResult && <TestRegionResultView {...regionResult} />}
+          {regionResult && (
+            <TestRegionResultView
+              results={regionResult.results}
+              screenW={regionResult.screenW}
+              screenH={regionResult.screenH}
+              selected={gazeModelKind}
+              onSelect={setGazeModelKind}
+            />
+          )}
           {gazeNote && (
             <p className="mb-4 rounded-lg bg-amber-50 p-3 text-sm text-amber-900">{gazeNote}</p>
           )}

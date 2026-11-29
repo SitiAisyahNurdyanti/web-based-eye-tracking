@@ -5,11 +5,11 @@
 // bisa melatih model tanpa mengunggah CSV. Data hilang saat tab ditutup.
 // CSV penelitian tetap menjadi sumber data utama; ini hanya untuk tampilan.
 
-import { GAZE_MODEL } from "@/lib/eyetracking/config";
+import { DEFAULT_GAZE_MODEL, type GazeModelKind } from "@/lib/eyetracking/config";
 import type { LogRow } from "@/lib/eyetracking/types";
 
 import { frameFeatures } from "./features";
-import { fitRidge, type RidgeModel } from "./ridge";
+import { fitGazeModel, type GazeModel } from "./models";
 
 const KEY_PREFIX = "gaze-training:";
 
@@ -78,8 +78,10 @@ export function parseTrainingSet(raw: string | null): TrainingSet | null {
 // Minimal frame latih supaya model layak dipakai (sekitar 4 titik x 30 frame).
 export const MIN_TRAINING_FRAMES = 120;
 
-export function trainGazeModel(set: TrainingSet): RidgeModel | null {
-  if (GAZE_MODEL.degree !== 1) throw new Error("Browser hanya mendukung Ridge linear (degree 1).");
+export function trainGazeModel(
+  set: TrainingSet,
+  kind: GazeModelKind = DEFAULT_GAZE_MODEL
+): GazeModel | null {
   if (set.X.length < MIN_TRAINING_FRAMES) return null;
-  return fitRidge(set.X, set.Y, GAZE_MODEL.alpha);
+  return fitGazeModel(kind, set.X, set.Y);
 }

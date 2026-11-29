@@ -4,7 +4,7 @@
 import type { LogRow, SessionInfo } from "@/lib/eyetracking/types";
 
 import { frameFeatures } from "./features";
-import { predictRidge, type RidgeModel } from "./ridge";
+import { predictGaze, type GazeModel } from "./models";
 import {
   angularErrorDeg,
   hitCentered,
@@ -48,7 +48,7 @@ export function physicalSetupOf(session: SessionInfo): PhysicalSetup {
 
 export function computeTestRegionResult(
   rows: LogRow[],
-  model: RidgeModel,
+  model: GazeModel,
   grid: RegionGrid,
   setup: PhysicalSetup
 ): TestRegionResult {
@@ -62,7 +62,7 @@ export function computeTestRegionResult(
     byPoint.set(row.point.pointId, entry);
     if (!isTrainingRow(row)) continue;
     const f = frameFeatures(row.frame);
-    if (f) entry.preds.push(predictRidge(model, f));
+    if (f) entry.preds.push(predictGaze(model, f));
   }
 
   let frameHits = 0;

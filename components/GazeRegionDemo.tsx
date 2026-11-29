@@ -1,6 +1,6 @@
 "use client";
 
-// Demo region pandangan secara real-time. Model Ridge dilatih di browser dari
+// Demo region pandangan secara real-time. Model pilihan (Ridge/SVR/MLP) dilatih di browser dari
 // data kalibrasi tab ini (sessionStorage), lalu setiap frame webcam ditebak dan
 // region layar yang sedang dilihat dinyalakan. Tidak ada data yang direkam.
 
@@ -9,27 +9,42 @@ import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore
 
 import WebcamFaceLandmarker from "@/components/WebcamFaceLandmarker";
 import { exitFullscreen } from "@/hooks/useFullscreenGuard";
-import { GAZE_MODEL, GAZE_REGION } from "@/lib/eyetracking/config";
+import {
+  DEFAULT_GAZE_MODEL,
+  GAZE_MODEL_KINDS,
+  GAZE_MODELS,
+  GAZE_REGION,
+  type GazeModelKind,
+} from "@/lib/eyetracking/config";
 import type { EyeTrackingFrame } from "@/lib/eyetracking/types";
 import { frameFeatures } from "@/lib/gaze/features";
 import { GazeSmoother, regionOf, sameRegion, type Region } from "@/lib/gaze/region";
-import { predictRidge } from "@/lib/gaze/ridge";
+import { predictGaze } from "@/lib/gaze/models";
 import { parseTrainingSet, readTrainingRaw, trainGazeModel } from "@/lib/gaze/training";
 
 type GazeRegionDemoProps = {
   calSessionId: string;
   participantId?: string;
+  initialModel?: GazeModelKind;
 };
 
 const noSubscribe = () => () => {};
 const clamp01 = (v: number) => Math.min(1, Math.max(0, v));
 
-export default function GazeRegionDemo({ calSessionId, participantId }: GazeRegionDemoProps) {
+export default function GazeRegionDemo({
+  calSessionId,
+  participantId,
+  initialModel = DEFAULT_GAZE_MODEL,
+}: GazeRegionDemoProps) {
+  const [modelKind, setModelKind] = useState<GazeModelKind>(initialModel);
   // sessionStorage hanya ada di browser: saat render server nilainya null.
   const hydrated = useSyncExternalStore(noSubscribe, () => true, () => false);
   const raw = useSyncExternalStore(noSubscribe, () => readTrainingRaw(calSessionId), () => null);
   const trainingSet = useMemo(() => parseTrainingSet(raw), [raw]);
-  const model = useMemo(() => (trainingSet ? trainGazeModel(trainingSet) : null), [trainingSet]);
+  const model = useMemo(
+    () => (trainingSet ? trainGazeModel(trainingSet, modelKind) : null),
+    [trainingSet, modelKind]
+  );
 
   const [running, setRunning] = useState(false);
   const [faceIsValid, setFaceIsValid] = useState(false);
@@ -91,7 +106,7 @@ export default function GazeRegionDemo({ calSessionId, participantId }: GazeRegi
       }
       lastValidRef.current = frame.timestamp;
 
-      const [x, y] = predictRidge(model, features);
+      const [x, y] = predictGaze(model, features);
       const smoothed = smoother.push(frame.timestamp, x, y);
       if (!smoothed) return;
 
@@ -149,7 +164,7 @@ export default function GazeRegionDemo({ calSessionId, participantId }: GazeRegi
           <div className="w-full max-w-md rounded-xl bg-white px-8 py-6 text-center shadow-lg">
             <h1 className="mb-1 text-2xl font-bold text-black">Demo Region Pandangan</h1>
             <p className="mb-4 text-xs font-medium uppercase tracking-wide text-gray-400">
-              Grid {cols}×{rows} · Ridge linear (alpha {GAZE_MODEL.alpha})
+              Grid {cols}×{rows} · {GAZE_MODELS[modelKind].label} ({GAZE_MODELS[modelKind].detail})
             </p>
 
             {!hydrated ? (
@@ -176,6 +191,26 @@ export default function GazeRegionDemo({ calSessionId, participantId }: GazeRegi
                   Kalibrasi {calSessionId}
                   {participantId ? ` · peserta ${participantId}` : ""} · {model.nTrain} frame latih
                 </p>
+
+                <div className="mb-4">
+                  <p className="mb-2 text-sm text-gray-700">Model untuk menebak:</p>
+                  <div className="flex justify-center gap-2">
+                    {GAZE_MODEL_KINDS.map((kind) => (
+                      <button
+                        key={kind}
+                        type="button"
+                        onClick={() => setModelKind(kind)}
+                        className={`rounded-md border px-3 py-1 text-sm ${
+                          kind === modelKind
+                            ? "border-blue-600 bg-blue-600 text-white"
+                            : "border-gray-300 bg-white text-gray-700 hover:bg-gray-50"
+                        }`}
+                      >
+                        {GAZE_MODELS[kind].label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
 
                 <label className="mb-4 flex items-center justify-center gap-2 text-sm text-gray-700">
                   <input type="checkbox" checked={showDot} onChange={(e) => setShowDot(e.target.checked)} />

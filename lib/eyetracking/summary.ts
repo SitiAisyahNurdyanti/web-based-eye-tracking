@@ -72,10 +72,23 @@ export function computeSummary(
     totalFrames,
     validFrames,
     durationS,
-    processedFps: durationS > 0 ? totalFrames / durationS : NaN,
+    cameraFps: cameraFpsOf(rows),
+    // (N-1)/durasi: jumlah selang antarframe dibagi waktu.
+    processedFps: durationS > 0 && totalFrames > 1 ? (totalFrames - 1) / durationS : NaN,
     effectiveFps: durationS > 0 ? validFrames / durationS : NaN,
     meanDetectionMs,
     captureTimeRatio,
     meanFixationLatencyMs,
   };
+}
+
+// FPS kamera selama sesi: frame yang dikirim kamera (cameraFrameCount)
+// dibagi waktu, dari frame pertama sampai terakhir yang punya hitungan.
+export function cameraFpsOf(rows: LogRow[]): number {
+  const counted = rows.filter((r) => Number.isFinite(r.frame.cameraFrameCount));
+  if (counted.length < 2) return NaN;
+  const a = counted[0].frame;
+  const b = counted[counted.length - 1].frame;
+  const dt = (b.timestamp - a.timestamp) / 1000;
+  return dt > 0 ? (b.cameraFrameCount - a.cameraFrameCount) / dt : NaN;
 }

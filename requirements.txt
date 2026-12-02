@@ -1,0 +1,60 @@
+# ==========================================================================
+# KEBUTUHAN WEB EYE TRACKING
+# ==========================================================================
+# Ini proyek Node.js (Next.js), bukan Python. File ini hanya DAFTAR
+# kebutuhan dan cara instalasi. Semua baris berupa komentar, jadi
+# "pip install -r requirements.txt" tidak memasang apa pun.
+#
+# Library sebenarnya dicatat di package.json dan dikunci di
+# package-lock.json. Untuk memasangnya, pakai: npm ci
+#
+# Versi di bawah diambil dari package-lock.json (2 Desember 2026).
+# Jika package.json / package-lock.json berubah, perbarui juga file ini.
+# ==========================================================================
+
+# --------------------------------------------------------------------------
+# 1. PERANGKAT LUNAK YANG HARUS DIPASANG SENDIRI
+# --------------------------------------------------------------------------
+# Node.js     >= 20.9.0   (laptop pengembangan: 22.21.0)
+# npm         ikut terpasang bersama Node.js (laptop pengembangan: 10.9.4)
+# Google Chrome           versi terbaru, izinkan akses kamera
+# Webcam                  kamera laptop atau webcam USB
+#
+# Juga dibutuhkan:
+# - Internet saat halaman dibuka. Model MediaPipe diunduh dari:
+#     https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.0.1/wasm
+#     https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/latest/face_landmarker.task
+# - Website dibuka di localhost (laptop yang sama dengan webcam),
+#   karena browser hanya mengizinkan kamera di localhost atau https.
+
+# --------------------------------------------------------------------------
+# 2. LIBRARY UTAMA (dipasang otomatis oleh "npm ci")
+# --------------------------------------------------------------------------
+# next                       16.3.4    framework website
+# react                      19.2.8    tampilan
+# react-dom                  19.2.8    tampilan di browser
+# @mediapipe/tasks-vision    1.0.1     deteksi wajah, mata, dan iris
+
+# --------------------------------------------------------------------------
+# 3. LIBRARY PENGEMBANGAN (dipasang otomatis oleh "npm ci")
+# --------------------------------------------------------------------------
+# typescript                 5.9.3
+# tailwindcss                4.3.3
+# @tailwindcss/postcss       4.3.3
+# eslint                     9.39.5
+# eslint-config-next         16.3.4
+# @types/node                20.19.43
+# @types/react               19.2.18
+# @types/react-dom           19.2.7
+
+# --------------------------------------------------------------------------
+# 4. CARA MENJALANKAN (dari folder web-eye-tracking)
+# --------------------------------------------------------------------------
+# npm ci           pasang library persis sesuai package-lock.json
+# npm run build    siapkan versi produksi (ulangi setiap kode berubah)
+# npm start        jalankan, lalu buka http://localhost:3000 di Chrome
+#
+# Untuk pengambilan data pakai "npm start", bukan "npm run dev".
+# Langkah lengkap dan checklist sesi ada di README.md.
+#
+# Analisis data (Python) memakai file terpisah: ../gaze-model/requirements.txt

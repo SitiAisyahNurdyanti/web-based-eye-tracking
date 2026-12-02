@@ -11,14 +11,25 @@ import {
   GATEKEEPER,
 } from "@/lib/eyetracking/config";
 import { evaluateGatekeeper, pickLandmarks } from "@/lib/eyetracking/gatekeeper";
-import type { EyeTrackingFrame } from "@/lib/eyetracking/types";
+import type { CameraStreamInfo, EyeTrackingFrame, LiveFps } from "@/lib/eyetracking/types";
 
 // Diekspor ulang agar import lama dari file ini tetap berfungsi.
 export { EYE_INDICES, IRIS_INDICES, GATEKEEPER };
 export type { EyeTrackingFrame, LandmarkPoint } from "@/lib/eyetracking/types";
 
 type WebcamFaceLandmarkerProps = {
+  // Kamera yang dipakai (deviceId dari enumerateDevices). Kosong = kamera default.
+  deviceId?: string;
+  // Setting yang DIMINTA ke kamera ("ideal": kamera boleh memberi yang lain;
+  // hasil sebenarnya dilaporkan lewat onCameraInfo).
+  requestedWidth?: number;
+  requestedHeight?: number;
+  requestedFrameRate?: number;
   showPreview?: boolean;
+  // Dipanggil setiap kamera (re)start dengan setting yang benar-benar didapat.
+  onCameraInfo?: (info: CameraStreamInfo) => void;
+  // FPS terukur, diperbarui sekitar sekali per detik.
+  onLiveFps?: (fps: LiveFps) => void;
   onFaceValidChange?: (isValid: boolean) => void;
   // Dipanggil untuk SETIAP frame yang diproses, termasuk frame
   // tanpa wajah atau tidak valid, agar raw log lengkap.
@@ -27,6 +38,7 @@ type WebcamFaceLandmarkerProps = {
 
 type VideoFrameMeta = {
   mediaTime: number;
+  presentedFrames?: number;
   captureTime?: number;
 };
 
@@ -37,8 +49,20 @@ type VideoWithFrameCallback = HTMLVideoElement & {
   cancelVideoFrameCallback?: (handle: number) => void;
 };
 
+// Jika requestVideoFrameCallback tidak memberi kabar selama ini (ms),
+// misalnya browser tidak mendukung, frame diproses dengan cara lama
+// (setiap kali video.currentTime berubah) dan FPS kamera tidak terukur.
+const VFC_STALE_MS = 500;
+const LIVE_FPS_WINDOW_MS = 1000;
+
 export default function WebcamFaceLandmarker({
+  deviceId = "",
+  requestedWidth = 1280,
+  requestedHeight = 720,
+  requestedFrameRate = 30,
   showPreview = true,
+  onCameraInfo,
+  onLiveFps,
   onFaceValidChange,
   onFrame,
 }: WebcamFaceLandmarkerProps) {
@@ -46,10 +70,12 @@ export default function WebcamFaceLandmarker({
   const canvasRef = useRef<HTMLCanvasElement>(null);
 
   // Nilai terbaru disimpan di ref supaya loop deteksi tidak perlu
-  // di-restart (dan webcam tidak dimatikan) ketika props berubah.
+  // di-restart (dan webcam tidak dimatikan) ketika callback berubah.
   const showPreviewRef = useRef(showPreview);
   const faceValidCallbackRef = useRef(onFaceValidChange);
   const frameCallbackRef = useRef(onFrame);
+  const cameraInfoCallbackRef = useRef(onCameraInfo);
+  const liveFpsCallbackRef = useRef(onLiveFps);
 
   useEffect(() => {
     showPreviewRef.current = showPreview;
@@ -63,9 +89,18 @@ export default function WebcamFaceLandmarker({
     frameCallbackRef.current = onFrame;
   }, [onFrame]);
 
+  useEffect(() => {
+    cameraInfoCallbackRef.current = onCameraInfo;
+  }, [onCameraInfo]);
+
+  useEffect(() => {
+    liveFpsCallbackRef.current = onLiveFps;
+  }, [onLiveFps]);
+
   const [error, setError] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(true);
 
+  // Kamera di-restart hanya jika kamera atau setting yang diminta berubah.
   useEffect(() => {
     // Disalin di awal effect agar cleanup memakai elemen video yang sama.
     const videoEl = videoRef.current as VideoWithFrameCallback | null;
@@ -81,19 +116,32 @@ export default function WebcamFaceLandmarker({
     let lastFaceValid: boolean | null = null;
     let drawingUtils: DrawingUtils | null = null;
 
-    // Metadata frame terakhir dari requestVideoFrameCallback.
-    let lastMeta: { mediaTime: number; captureTime: number } | null = null;
+    // Dari requestVideoFrameCallback: hitungan frame kamera, waktu capture
+    // frame terbaru, dan apakah ada frame baru yang belum diproses.
+    let cameraFrames = NaN;
+    let lastCaptureTime: number | null = null;
+    let pendingFrame = false;
+    let lastVfcAt = -Infinity;
+
+    // Jendela pengukuran FPS live.
+    let processedFrames = 0;
+    let winStart = performance.now();
+    let winCamera = NaN;
+    let winProcessed = 0;
 
     const start = async () => {
+      setError(null);
+      setIsLoading(true);
       try {
         const faceLandmarker = await getFaceLandmarker();
         if (cancelled) return;
 
         const newStream = await navigator.mediaDevices.getUserMedia({
           video: {
-            width: { ideal: 1280 },
-            height: { ideal: 720 },
-            frameRate: { ideal: 30 },
+            ...(deviceId ? { deviceId: { exact: deviceId } } : {}),
+            width: { ideal: requestedWidth },
+            height: { ideal: requestedHeight },
+            frameRate: { ideal: requestedFrameRate },
           },
           audio: false,
         });
@@ -106,6 +154,24 @@ export default function WebcamFaceLandmarker({
         }
 
         stream = newStream;
+
+        // Setting yang benar-benar didapat + batas maksimal kamera.
+        const track = newStream.getVideoTracks()[0];
+        const settings = track?.getSettings() ?? {};
+        const caps =
+          track && typeof track.getCapabilities === "function"
+            ? track.getCapabilities()
+            : undefined;
+        cameraInfoCallbackRef.current?.({
+          deviceId: settings.deviceId ?? deviceId,
+          label: track?.label ?? "",
+          width: settings.width,
+          height: settings.height,
+          frameRate: settings.frameRate,
+          maxWidth: caps?.width?.max,
+          maxHeight: caps?.height?.max,
+          maxFrameRate: caps?.frameRate?.max,
+        });
 
         const video = videoEl;
         if (!video) {
@@ -120,26 +186,32 @@ export default function WebcamFaceLandmarker({
         setIsLoading(false);
 
         // ------------------------------------------------
-        // Ambil waktu capture kamera jika browser mendukung.
+        // requestVideoFrameCallback dipanggil setiap kali ada frame kamera
+        // baru: dipakai untuk menghitung FPS kamera, mengambil waktu
+        // capture, dan memastikan satu frame kamera diproses satu kali.
         // ------------------------------------------------
         if (typeof video.requestVideoFrameCallback === "function") {
           const onVideoFrame = (_now: number, metadata: VideoFrameMeta) => {
             if (cancelled) return;
 
+            cameraFrames =
+              typeof metadata.presentedFrames === "number"
+                ? metadata.presentedFrames
+                : (Number.isFinite(cameraFrames) ? cameraFrames : 0) + 1;
+
             const captureTime = metadata.captureTime;
 
             // Pakai hanya jika nilainya masuk akal
             // (timebase sama dengan performance.now()).
-            if (
+            lastCaptureTime =
               typeof captureTime === "number" &&
               captureTime > 0 &&
               Math.abs(performance.now() - captureTime) < 1000
-            ) {
-              lastMeta = { mediaTime: metadata.mediaTime, captureTime };
-            } else {
-              lastMeta = null;
-            }
+                ? captureTime
+                : null;
 
+            pendingFrame = true;
+            lastVfcAt = performance.now();
             vfcId = video.requestVideoFrameCallback!(onVideoFrame);
           };
 
@@ -149,7 +221,7 @@ export default function WebcamFaceLandmarker({
         // ------------------------------------------------
         // Proses satu frame
         // ------------------------------------------------
-        const processFrame = () => {
+        const processFrame = (vfcActive: boolean) => {
           const canvas = canvasRef.current;
           if (!canvas) return;
 
@@ -173,11 +245,8 @@ export default function WebcamFaceLandmarker({
           let timestamp: number;
           let timestampSource: EyeTrackingFrame["timestampSource"];
 
-          if (
-            lastMeta &&
-            Math.abs(lastMeta.mediaTime - video.currentTime) < 0.002
-          ) {
-            timestamp = performance.timeOrigin + lastMeta.captureTime;
+          if (vfcActive && lastCaptureTime !== null) {
+            timestamp = performance.timeOrigin + lastCaptureTime;
             timestampSource = "captureTime";
           } else {
             timestamp = performance.timeOrigin + performance.now();
@@ -200,6 +269,7 @@ export default function WebcamFaceLandmarker({
           }
 
           const detectionMs = performance.now() - t0;
+          processedFrames++;
 
           const landmarks = results.faceLandmarks[0];
           const faceDetected = !!landmarks && landmarks.length > 0;
@@ -236,6 +306,7 @@ export default function WebcamFaceLandmarker({
             timestamp,
             timestampSource,
             detectionMs,
+            cameraFrameCount: vfcActive ? cameraFrames : NaN,
             videoWidth: w,
             videoHeight: h,
             faceDetected,
@@ -279,16 +350,39 @@ export default function WebcamFaceLandmarker({
         // ------------------------------------------------
         // Loop utama. rAF tetap dipakai karena berjalan
         // walaupun video tidak terlihat (opacity 0).
+        // Frame diproses hanya jika kamera mengirim frame BARU, supaya
+        // satu frame kamera tidak diproses dua kali (mis. layar 60 Hz
+        // dengan kamera 30 FPS).
         // ------------------------------------------------
         const loop = () => {
           if (cancelled) return;
 
-          if (
-            video.readyState >= 2 &&
-            video.currentTime !== lastVideoTime
-          ) {
-            lastVideoTime = video.currentTime;
-            processFrame();
+          const now = performance.now();
+          const vfcActive = now - lastVfcAt < VFC_STALE_MS;
+
+          if (video.readyState >= 2) {
+            if (vfcActive) {
+              if (pendingFrame) {
+                pendingFrame = false;
+                processFrame(true);
+              }
+            } else if (video.currentTime !== lastVideoTime) {
+              lastVideoTime = video.currentTime;
+              processFrame(false);
+            }
+          }
+
+          // FPS live per ~1 detik.
+          if (now - winStart >= LIVE_FPS_WINDOW_MS) {
+            const sec = (now - winStart) / 1000;
+            liveFpsCallbackRef.current?.({
+              cameraFps:
+                vfcActive && Number.isFinite(winCamera) ? (cameraFrames - winCamera) / sec : NaN,
+              processedFps: (processedFrames - winProcessed) / sec,
+            });
+            winStart = now;
+            winCamera = vfcActive ? cameraFrames : NaN;
+            winProcessed = processedFrames;
           }
 
           rafId = requestAnimationFrame(loop);
@@ -297,6 +391,8 @@ export default function WebcamFaceLandmarker({
         loop();
       } catch (err) {
         console.error(err);
+        stream?.getTracks().forEach((track) => track.stop());
+        stream = null;
         if (cancelled) return;
 
         const name = err instanceof DOMException ? err.name : "";
@@ -305,8 +401,8 @@ export default function WebcamFaceLandmarker({
           setError(
             "Akses kamera ditolak. Izinkan akses kamera di pengaturan browser, lalu muat ulang halaman."
           );
-        } else if (name === "NotFoundError") {
-          setError("Webcam tidak ditemukan. Pastikan webcam terhubung.");
+        } else if (name === "NotFoundError" || name === "OverconstrainedError") {
+          setError("Webcam tidak ditemukan. Pastikan webcam yang dipilih terhubung.");
         } else if (name === "NotReadableError") {
           setError("Webcam sedang dipakai aplikasi lain.");
         } else {
@@ -334,7 +430,7 @@ export default function WebcamFaceLandmarker({
 
       if (video) video.srcObject = null;
     };
-  }, []);
+  }, [deviceId, requestedWidth, requestedHeight, requestedFrameRate]);
 
   return (
     <div

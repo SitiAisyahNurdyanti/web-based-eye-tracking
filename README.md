@@ -110,6 +110,31 @@ dan memiliki kolom `calibration_layout`.
   konversi error ke derajat sudut pandang:
   `deg = 2 * atan((err_px * screen_width_cm / screen_w) / (2 * viewing_distance_cm))`.
 
+## Drift correction (1 titik tengah)
+
+Di `/test-grid`, satu titik di tengah layar (50%, 50%) tampil 2 detik **tepat sebelum**
+12 titik test. Pengaturannya ada di `DRIFT` (`lib/eyetracking/config.ts`), kodenya di
+`lib/gaze/drift.ts`.
+
+1. Frame yang dipakai: fase `fixation` + `face_valid` (aturan A), minimal 30 frame.
+2. Untuk setiap model: `offset = median(tebakan) - posisi titik`.
+3. Offset < 3 derajat: hanya dicatat. Offset 3-5 derajat: `tebakan - offset`.
+   Offset > 5 derajat: tidak dikoreksi, dan sesinya ditandai perlu kalibrasi ulang.
+4. Titik diulang maksimal satu kali jika frame valid kurang atau offset salah satu
+   model > 5 derajat. Percobaan **terakhir** dipakai untuk semua model. Test tetap
+   dilanjutkan supaya datanya bisa dipakai untuk menguji batas ini.
+
+Tebakan asli tidak diubah. Hasil dengan dan tanpa koreksi dihitung dari rekaman yang
+sama, dan titik tengah tidak ikut dinilai.
+
+- `drift_DRIFT1_<session_id test>.csv`: frame titik tengah dari semua percobaan
+  (`point_id = 0`, `point_order` = nomor percobaan). Kolom
+  `measured_processed_frame_rate_fps` ikut menghitung jeda antar percobaan, jadi
+  jangan dipakai jika ada 2 percobaan.
+- CSV evaluasi per model punya kolom tambahan `drift_*` dan `corrected_*` di akhir.
+  Kolom lama tetap berisi hasil **tanpa** koreksi.
+- `test_TEST12_*.csv` tetap berisi 12 titik. Demo `/gaze-demo` tidak memakai koreksi ini.
+
 ## Tampilan region (model di browser)
 
 Tampilan ini hanya untuk umpan balik ke pengguna. **CSV penelitian tidak berubah.**

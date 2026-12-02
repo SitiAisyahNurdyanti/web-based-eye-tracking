@@ -21,7 +21,7 @@ export const FEATURE_NAMES = [
 ] as const;
 
 // inner = sudut dalam (dekat hidung), outer = sudut luar (dekat telinga)
-const EYES = {
+export const FEATURE_EYES = {
   R: { inner: 133, outer: 33, iris: 468 },
   L: { inner: 362, outer: 263, iris: 473 },
 } as const;
@@ -72,7 +72,7 @@ export function frameFeatures(frame: EyeTrackingFrame): number[] | null {
   const R = rotationMatrix(m);
   const out: number[] = [];
 
-  for (const eye of [EYES.R, EYES.L]) {
+  for (const eye of [FEATURE_EYES.R, FEATURE_EYES.L]) {
     const inner = findLandmark(frame.eyeLandmarks, eye.inner);
     const outer = findLandmark(frame.eyeLandmarks, eye.outer);
     const iris = findLandmark(frame.irisLandmarks, eye.iris);

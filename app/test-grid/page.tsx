@@ -1,7 +1,9 @@
 // Test grid 12 titik (TEST12): data UJI, tidak dipakai untuk melatih model.
 // Dibuka lewat tombol "Lanjut ke Test Grid" setelah kalibrasi, sehingga
 // ID partisipan, setup fisik, dan ID sesi kalibrasi terbawa lewat URL:
-//   /test-grid?pid=P01&cal=<session_id kalibrasi>&w=31&d=50
+//   /test-grid?pid=P01&cal=<session_id kalibrasi>&w=35&dc=55&d=56
+// (dc = kondisi jarak, d = jarak aktual). Kamera & setting dibaca dari
+// sessionStorage tab yang sama dan dikunci.
 import CalibrationSession from "@/components/CalibrationSession";
 import { CALIBRATION_LAYOUTS } from "@/lib/eyetracking/config";
 
@@ -21,6 +23,7 @@ export default async function TestGridPage({ searchParams }: TestGridPageProps) 
         participantId: first(sp.pid),
         pairedSessionId: first(sp.cal),
         screenWidthCm: first(sp.w),
+        viewingDistanceConditionCm: first(sp.dc),
         viewingDistanceCm: first(sp.d),
       }}
     />

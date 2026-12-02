@@ -15,6 +15,10 @@ export type EyeTrackingFrame = {
   // "now": waktu saat frame mulai diproses (fallback).
   timestampSource: "captureTime" | "now"; 
   detectionMs: number; // Durasi detectForVideo (ms)
+  // Jumlah kumulatif frame yang dikirim kamera ke browser sejak kamera menyala
+  // (presentedFrames dari requestVideoFrameCallback). Selisih antarbaris - 1 =
+  // frame kamera yang terlewat (tidak sempat diproses). NaN jika tidak tersedia.
+  cameraFrameCount: number;
 
   videoWidth: number;
   videoHeight: number;
@@ -57,8 +61,47 @@ export type CalibrationLayout = {
 export type SetupPrefill = {
   participantId?: string;
   screenWidthCm?: string;
-  viewingDistanceCm?: string;
+  viewingDistanceConditionCm?: string; // kondisi jarak: 45/55/65
+  viewingDistanceCm?: string;          // jarak aktual hasil ukur
   pairedSessionId?: string;
+};
+
+// Info stream kamera yang benar-benar didapat (dilaporkan WebcamFaceLandmarker).
+export type CameraStreamInfo = {
+  deviceId: string;
+  label: string;
+  // track.getSettings(): resolusi/FPS yang disetujui kamera
+  width?: number;
+  height?: number;
+  frameRate?: number;
+  // track.getCapabilities(): batas maksimal kamera (tidak semua browser)
+  maxWidth?: number;
+  maxHeight?: number;
+  maxFrameRate?: number;
+};
+
+// FPS terukur selama ~1 detik terakhir (untuk tampilan live).
+export type LiveFps = {
+  cameraFps: number;    // frame yang dikirim kamera
+  processedFps: number; // frame yang selesai diproses MediaPipe
+};
+
+// Setting kamera satu sesi (dicatat di CSV).
+export type CameraSessionInfo = {
+  cameraType: string;
+  deviceId: string;
+  label: string;
+  requestedWidth: number;
+  requestedHeight: number;
+  requestedFrameRate: number;
+  trackWidth?: number;
+  trackHeight?: number;
+  trackFrameRate?: number;
+  maxWidth?: number;
+  maxHeight?: number;
+  maxFrameRate?: number;
+  // true jika resolusi & FPS yang didapat sama dengan yang dipilih
+  settingsMatch: boolean;
 };
 
 export type Stage = "setup" | "calibrating" | "finished" | "aborted";
@@ -81,14 +124,17 @@ export type ActiveDot = {
 export type SessionInfo = {
   participantId: string;
   sessionId: string;
-  layoutId: CalibrationLayout["id"];
+  // "DRIFT1" hanya dipakai di CSV frame titik drift correction.
+  layoutId: CalibrationLayout["id"] | "DRIFT1";
   // Untuk test grid: session_id kalibrasi pasangannya ("" jika tidak ada).
   pairedSessionId: string;
   screenW: number;
   screenH: number;
   devicePixelRatio: number;
   screenWidthCm: number;     // lebar fisik area layar
-  viewingDistanceCm: number; // jarak mata ke layar
+  viewingDistanceConditionCm: number; // kondisi jarak: 45/55/65
+  viewingDistanceCm: number; // jarak aktual mata ke layar (dipakai untuk derajat)
+  camera: CameraSessionInfo;
 };
 
 // Hasil detektor fixation (I-DT) untuk satu frame
@@ -131,6 +177,8 @@ export type SessionSummary = {
   totalFrames: number;
   validFrames: number;
   durationS: number;
+  // FPS kamera = frame yang dikirim kamera; processed = frame yang diproses.
+  cameraFps: number;
   processedFps: number;
   effectiveFps: number;
   meanDetectionMs: number;

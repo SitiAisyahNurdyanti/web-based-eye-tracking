@@ -34,6 +34,7 @@ export default function TestRegionResultView({
         Ketiga model (parameter hasil tuning pilot study) dilatih dari kalibrasi sesi ini, lalu
         menebak arah pandangan selama test grid. Layar dibagi {cols}×{rows} region. Tebakan
         dianggap benar jika berada di dalam kotak seukuran 1 region yang berpusat di titik target.
+        Semua angka di bagian ini <strong>tanpa</strong> drift correction.
       </p>
 
       <div className="mb-4 overflow-x-auto">

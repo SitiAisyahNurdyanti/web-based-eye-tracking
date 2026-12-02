@@ -88,7 +88,9 @@ export const RANDOMIZE_ORDER = true;
 // Koordinat target harus sesuai dengan koordinat layar Tobii.
 export const REQUIRE_FULLSCREEN = true;
 
-// Batas minimal sampel fiksasi valid per titik (peringatan).
+// Batas minimal frame per titik di layar ringkasan. Peringatan mengulang sesi
+// memakai frame latih aturan A (fase fixation + face_valid); hitungan I-DT
+// hanya informasi.
 export const MIN_VALID_FIXATION_SAMPLES = 30;
 
 // Kalibrasi selalu pada pose netral
@@ -101,16 +103,66 @@ export const PHYSICAL_SETUP = {
   // 35 cm = laptop penelitian ASUS Vivobook 16 (V3607VU), 16" 16:9, 1920x1080.
   // Diukur dengan meteran: area layar menyala 35 x 20 cm.
   defaultScreenWidthCm: 35 as number | null,
-  // Protokol jarak mata ke layar (cm): tiap peserta direkam di 45, 50, 55,
-  // dan 60 cm. Jarak sebenarnya diukur dan dicatat per sesi.
-  // Semua jarak masih di dalam jarak kerja Tobii Pro Spark (45-95 cm).
-  recommendedViewingDistanceCm: { min: 45, max: 60 },
-  // Nilai awal di form (tengah rentang).
-  defaultViewingDistanceCm: 50,
+  // Protokol jarak (diputuskan 29 November 2026, dipakai bersama rekan):
+  // 3 kondisi dengan interval 10 cm. Jarak aktual diukur dengan meteran dan
+  // harus masuk rentang kondisinya:
+  //   45 cm -> 41–50 cm,  55 cm -> 51–60 cm,  65 cm -> 61–70 cm
+  // (secara angka: lebih dari kondisi-5 sampai dengan kondisi+5).
+  // Kondisi 45 cm sedikit di bawah batas jarak kerja Tobii Pro Spark (45-95 cm).
+  viewingDistanceConditionsCm: [45, 55, 65] as const,
+  viewingDistanceHalfRangeCm: 5,
+  defaultViewingDistanceConditionCm: 55,
   // Rentang wajar untuk validasi input (di luar ini input ditolak).
   screenWidthCm: { min: 15, max: 100 },
   viewingDistanceCm: { min: 30, max: 120 },
 };
+
+// Rentang jarak aktual untuk satu kondisi: (min, max], mis. 45 -> (40, 50].
+export function viewingDistanceRangeOf(conditionCm: number): { min: number; max: number } | null {
+  if (!(PHYSICAL_SETUP.viewingDistanceConditionsCm as readonly number[]).includes(conditionCm)) return null;
+  const h = PHYSICAL_SETUP.viewingDistanceHalfRangeCm;
+  return { min: conditionCm - h, max: conditionCm + h };
+}
+
+// Teks rentang untuk tampilan, mis. "41–50".
+export function viewingDistanceRangeLabel(conditionCm: number): string {
+  const r = viewingDistanceRangeOf(conditionCm);
+  return r ? `${r.min + 1}–${r.max}` : "-";
+}
+
+export function isViewingDistanceInCondition(conditionCm: number, actualCm: number): boolean {
+  const r = viewingDistanceRangeOf(conditionCm);
+  return !!r && Number.isFinite(actualCm) && actualCm > r.min && actualCm <= r.max;
+}
+
+// KAMERA & AKUISISI (dipilih di halaman setup, dicatat di CSV)
+// Satu webcam diuji per sesi; Tobii Pro Spark merekam terpisah sebagai pembanding.
+export type CameraType = "laptop" | "brio100" | "brio4k" | "realsense-d455";
+
+export const CAMERA_TYPES: { id: CameraType; label: string }[] = [
+  { id: "laptop", label: "Kamera laptop (bawaan)" },
+  { id: "brio100", label: "Logitech Brio 100" },
+  { id: "brio4k", label: "Logitech Brio 4K" },
+  { id: "realsense-d455", label: "Intel RealSense D455 (RGB)" },
+];
+
+export const VIDEO_RESOLUTIONS = {
+  "720p": { width: 1280, height: 720, label: "720p (1280×720)" },
+  "1080p": { width: 1920, height: 1080, label: "1080p (1920×1080)" },
+} as const;
+export type VideoResolutionId = keyof typeof VIDEO_RESOLUTIONS;
+
+export const VIDEO_FRAME_RATES = [30, 60] as const;
+export type VideoFrameRate = (typeof VIDEO_FRAME_RATES)[number];
+
+export const DEFAULT_CAPTURE: { resolution: VideoResolutionId; frameRate: VideoFrameRate } = {
+  resolution: "720p",
+  frameRate: 30,
+};
+
+// FPS yang didapat dianggap sesuai pilihan jika selisihnya <= nilai ini
+// (driver sering melaporkan 29,97 atau 30,00003 untuk 30 FPS).
+export const FPS_MATCH_TOLERANCE = 1;
 
 // FIXATION (I-DT online kumulatif, lihat lib/eyetracking/fixation.ts)
 // Posisi iris diukur relatif terhadap sudut mata, dalam satuan "panjang mata".
@@ -128,6 +180,46 @@ export const FIXATION = {
   maxDeviationV: 0.008,
   // Jeda antarframe lebih dari ini memutus fixation (frame hilang).
   maxGapMs: 100,
+};
+
+// PERINGATAN POSE KEPALA (hanya tampilan; data, model, dan CSV tidak berubah)
+// Pitch = sudut menunduk (+) / mendongak (-). Yang dibandingkan adalah median
+// pitch saat test grid dengan median pitch saat kalibrasi.
+// Batas dipilih dari data pilot (21 sesi, 6 peserta; Ridge terkunci, HV13,
+// aturan A):
+// - perubahan pitch vs pergeseran vertikal tebakan: Spearman rho = -0,67
+// - |perubahan| > 2 derajat: 6 sesi, error rata-rata 6,0 derajat
+// - |perubahan| <= 2 derajat: 15 sesi, error rata-rata 3,3 derajat
+// - 4 dari 6 sesi dengan error > 5 derajat melewati batas ini
+// Batas ini eksploratif (dipilih dan dinilai pada data yang sama), jadi
+// dipakai sebagai peringatan, bukan syarat otomatis membuang sesi.
+export const HEAD_POSE = {
+  maxPitchChangeDeg: 2,
+  // Tampilan live: median pitch selama jendela ini.
+  liveWindowMs: 1000,
+  liveMinSamples: 10,
+  liveUpdateMs: 250,
+};
+
+// DRIFT CORRECTION 1 TITIK (hanya test grid, tepat sebelum 12 titik)
+// Titik tampil selama POINT_DURATION_MS; TRANSITION_MS pertama tidak dipakai.
+// Batas masih perlu diuji dengan data baru:
+// - minOffsetDeg 3: simulasi pilot (notebook bagian 11.3). Koreksi merugikan
+//   saat offset kecil (< 2,5) dan membantu saat offset >= 3.
+// - maxOffsetDeg 5: diadaptasi dari EyeLink 1000 Plus User Manual v1.0.12
+//   (hlm. 92 dan 94), yang jauh lebih akurat daripada webcam.
+// Test tetap dilanjutkan walaupun offset terlalu besar, supaya datanya bisa
+// dipakai untuk menguji batas ini. Sesinya ditandai perlu kalibrasi ulang.
+export const DRIFT = {
+  enabled: true,
+  // Tengah layar; tidak termasuk 12 titik test. id 0 = bukan titik test.
+  point: { id: 0, x: 50, y: 50 } as CalibrationPoint,
+  minOffsetDeg: 3,
+  maxOffsetDeg: 5,
+  minFrames: 30,
+  // Titik diulang jika frame valid kurang atau offset salah satu model terlalu
+  // besar. Yang dipakai selalu percobaan terakhir, untuk semua model.
+  maxAttempts: 2,
 };
 
 // MODEL GAZE DI BROWSER (demo region & hasil test grid; TIDAK mengubah data CSV)

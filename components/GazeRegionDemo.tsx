@@ -17,6 +17,10 @@ import {
   type GazeModelKind,
 } from "@/lib/eyetracking/config";
 import type { EyeTrackingFrame } from "@/lib/eyetracking/types";
+import {
+  VIDEO_RESOLUTIONS,
+} from "@/lib/eyetracking/config";
+import { parseSessionSetup, readSessionSetupRaw } from "@/lib/eyetracking/sessionSetup";
 import { frameFeatures } from "@/lib/gaze/features";
 import { GazeSmoother, regionOf, sameRegion, type Region } from "@/lib/gaze/region";
 import { predictGaze } from "@/lib/gaze/models";
@@ -41,6 +45,10 @@ export default function GazeRegionDemo({
   const hydrated = useSyncExternalStore(noSubscribe, () => true, () => false);
   const raw = useSyncExternalStore(noSubscribe, () => readTrainingRaw(calSessionId), () => null);
   const trainingSet = useMemo(() => parseTrainingSet(raw), [raw]);
+  // Kamera & setting yang sama dengan kalibrasi (jika tersimpan di tab ini).
+  const setupRaw = useSyncExternalStore(noSubscribe, () => readSessionSetupRaw(calSessionId), () => null);
+  const setup = useMemo(() => parseSessionSetup(setupRaw), [setupRaw]);
+  const capture = setup ? VIDEO_RESOLUTIONS[setup.resolution] : undefined;
   const model = useMemo(
     () => (trainingSet ? trainGazeModel(trainingSet, modelKind) : null),
     [trainingSet, modelKind]
@@ -152,6 +160,10 @@ export default function GazeRegionDemo({
       >
         <div className="w-full max-w-3xl">
           <WebcamFaceLandmarker
+            deviceId={setup?.deviceId}
+            requestedWidth={capture?.width}
+            requestedHeight={capture?.height}
+            requestedFrameRate={setup?.frameRate}
             showPreview={!running}
             onFaceValidChange={setFaceIsValid}
             onFrame={handleFrame}

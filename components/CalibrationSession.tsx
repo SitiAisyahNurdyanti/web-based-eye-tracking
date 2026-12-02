@@ -5,33 +5,73 @@
 // /test-grid (TEST12, data uji). Perbedaannya hanya pada layout titik
 // yang dikirim lewat props.
 
-import { useCallback, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 
 import WebcamFaceLandmarker from "@/components/WebcamFaceLandmarker";
+import CameraSetupPanel, { type CameraDevice } from "@/components/CameraSetupPanel";
 import CalibrationDot from "@/components/CalibrationDot";
 import SessionSummaryCard from "@/components/SessionSummaryCard";
 import TestRegionResultView from "@/components/TestRegionResultView";
+import DriftResultView from "@/components/DriftResultView";
 
 import { usePointSequence } from "@/hooks/usePointSequence";
 import { exitFullscreen, useFullscreenGuard } from "@/hooks/useFullscreenGuard";
 
 import {
+  DEFAULT_CAPTURE,
   DEFAULT_GAZE_MODEL,
+  DRIFT,
   FIXATION,
   GAZE_MODEL_KINDS,
+  GAZE_MODELS,
   GAZE_REGION,
+  HEAD_POSE,
   PHYSICAL_SETUP,
   POINT_DURATION_MS,
   PRE_START_DELAY_MS,
   RANDOMIZE_ORDER,
   REQUIRE_FULLSCREEN,
   TRANSITION_MS,
+  VIDEO_RESOLUTIONS,
+  isViewingDistanceInCondition,
+  viewingDistanceRangeLabel,
+  viewingDistanceRangeOf,
   type GazeModelKind,
+  type VideoFrameRate,
+  type VideoResolutionId,
 } from "@/lib/eyetracking/config";
-import { buildCalibrationCsv, downloadCsv } from "@/lib/eyetracking/csv";
+import {
+  buildCalibrationCsv,
+  buildTestEvaluationCsv,
+  downloadCsv,
+  downloadText,
+} from "@/lib/eyetracking/csv";
+import {
+  headPitchDeg,
+  PitchMonitor,
+  readPitchBaseline,
+  savePitchBaseline,
+  sessionPitchDeg,
+} from "@/lib/eyetracking/headPose";
+import {
+  cameraSessionInfo,
+  matchesCalibration,
+  parseSessionSetup,
+  readSessionSetupRaw,
+  saveSessionSetup,
+  settingsMatch,
+} from "@/lib/eyetracking/sessionSetup";
 import { FixationDetector } from "@/lib/eyetracking/fixation";
 import { computeSummary } from "@/lib/eyetracking/summary";
 import { formatSessionTime, shuffle } from "@/lib/eyetracking/utils";
+import {
+  appliedOffset,
+  computeDriftCheck,
+  needsDriftRetry,
+  type DriftCheck,
+} from "@/lib/gaze/drift";
+import { buildModelBundle } from "@/lib/gaze/exportModel";
+import type { GazeModel } from "@/lib/gaze/models";
 import {
   buildTrainingSet,
   parseTrainingSet,
@@ -46,7 +86,9 @@ import {
 } from "@/lib/gaze/testResult";
 import type {
   CalibrationLayout,
+  CameraStreamInfo,
   EyeTrackingFrame,
+  LiveFps,
   LogRow,
   Phase,
   SessionInfo,
@@ -60,6 +102,9 @@ type CalibrationSessionProps = {
   prefill?: SetupPrefill;
 };
 
+const noSubscribe = () => () => {};
+const parseNum = (text: string) => Number(text.trim().replace(",", "."));
+
 export default function CalibrationSession({ layout, prefill }: CalibrationSessionProps) {
   const pointCount = layout.points.length;
   const isTest = layout.kind === "test";
@@ -72,22 +117,102 @@ export default function CalibrationSession({ layout, prefill }: CalibrationSessi
   const [message, setMessage] = useState<string | null>(null);
   const [summary, setSummary] = useState<SessionSummary | null>(null);
   const [sessionId, setSessionId] = useState<string | null>(null);
+  const [sessionInfo, setSessionInfo] = useState<SessionInfo | null>(null);
 
   // Setup fisik (disimpan sebagai teks agar input bisa dikosongkan saat diketik)
   const [screenWidthCm, setScreenWidthCm] = useState(
     prefill?.screenWidthCm ?? PHYSICAL_SETUP.defaultScreenWidthCm?.toString() ?? ""
   );
-  const [viewingDistanceCm, setViewingDistanceCm] = useState(
-    prefill?.viewingDistanceCm ?? PHYSICAL_SETUP.defaultViewingDistanceCm.toString()
+  const [distanceConditionSel, setDistanceConditionSel] = useState(
+    prefill?.viewingDistanceConditionCm ?? String(PHYSICAL_SETUP.defaultViewingDistanceConditionCm)
   );
+  const [viewingDistanceSel, setViewingDistanceSel] = useState(prefill?.viewingDistanceCm ?? "");
 
-  // Peringatan (tidak memblokir) jika jarak di luar rentang protokol.
-  const recDist = PHYSICAL_SETUP.recommendedViewingDistanceCm;
-  const typedDistance = Number(viewingDistanceCm.replace(",", "."));
-  const distanceOutsideProtocol =
-    viewingDistanceCm.trim() !== "" &&
-    Number.isFinite(typedDistance) &&
-    (typedDistance < recDist.min || typedDistance > recDist.max);
+  // Kamera yang diuji (pilihan pengguna) + yang benar-benar didapat dari kamera.
+  const [deviceIdSel, setDeviceIdSel] = useState("");
+  const [cameraTypeSel, setCameraTypeSel] = useState("");
+  const [resolutionSel, setResolutionSel] = useState<VideoResolutionId>(DEFAULT_CAPTURE.resolution);
+  const [frameRateSel, setFrameRateSel] = useState<VideoFrameRate>(DEFAULT_CAPTURE.frameRate);
+  const [cameraInfo, setCameraInfo] = useState<CameraStreamInfo | null>(null);
+  const [liveFps, setLiveFps] = useState<LiveFps | null>(null);
+  const [devices, setDevices] = useState<CameraDevice[]>([]);
+  const [acceptMismatch, setAcceptMismatch] = useState(false);
+
+  // Test grid berpasangan: setup kalibrasi (kamera, setting, jarak) dibaca dari
+  // sessionStorage tab ini dan DIKUNCI. sessionStorage hanya ada di browser.
+  const pairedSetupRaw = useSyncExternalStore(
+    noSubscribe,
+    () => (isTest && pairedSessionId ? readSessionSetupRaw(pairedSessionId) : null),
+    () => null
+  );
+  const pairedSetup = useMemo(() => parseSessionSetup(pairedSetupRaw), [pairedSetupRaw]);
+  const locked = !!pairedSetup;
+
+  // Pitch kepala saat kalibrasi pasangan, untuk peringatan perubahan pose.
+  const pitchBaseline = useSyncExternalStore(
+    noSubscribe,
+    () => (isTest ? readPitchBaseline(pairedSessionId) : null),
+    () => null
+  );
+  const [livePitch, setLivePitch] = useState<number | null>(null);
+  const [testPitchChange, setTestPitchChange] = useState<number | null>(null);
+  const [pitchMonitor] = useState(
+    () => new PitchMonitor(HEAD_POSE.liveWindowMs, HEAD_POSE.liveMinSamples)
+  );
+  const lastPitchUpdateRef = useRef(0);
+
+  const deviceId = pairedSetup?.deviceId ?? deviceIdSel;
+  const cameraType = pairedSetup?.cameraType ?? cameraTypeSel;
+  const resolution = pairedSetup?.resolution ?? resolutionSel;
+  const frameRate = pairedSetup?.frameRate ?? frameRateSel;
+  const widthText = pairedSetup ? String(pairedSetup.screenWidthCm) : screenWidthCm;
+  const conditionText = pairedSetup ? String(pairedSetup.viewingDistanceConditionCm) : distanceConditionSel;
+  const distanceText = pairedSetup ? String(pairedSetup.viewingDistanceCm) : viewingDistanceSel;
+
+  const requested = VIDEO_RESOLUTIONS[resolution];
+  const cameraMatch = settingsMatch(cameraInfo, requested.width, requested.height, frameRate);
+  const pairedCameraMatch = !pairedSetup || matchesCalibration(cameraInfo, pairedSetup);
+
+  const conditionCm = Number(conditionText);
+  const typedDistance = parseNum(distanceText);
+  const distanceOutsideCondition =
+    distanceText.trim() !== "" && !isViewingDistanceInCondition(conditionCm, typedDistance);
+
+  // Daftar webcam. Label baru terisi setelah izin kamera diberikan, jadi
+  // dibaca ulang setiap kali kamera (re)start atau perangkat dicolok/dicabut.
+  useEffect(() => {
+    const md = navigator.mediaDevices;
+    if (!md?.enumerateDevices) return;
+    let cancelled = false;
+    const load = () => {
+      md.enumerateDevices()
+        .then((list) => {
+          if (cancelled) return;
+          setDevices(
+            list
+              .filter((d) => d.kind === "videoinput")
+              .map((d) => ({ deviceId: d.deviceId, label: d.label }))
+          );
+        })
+        .catch(() => {});
+    };
+    load();
+    md.addEventListener("devicechange", load);
+    return () => {
+      cancelled = true;
+      md.removeEventListener("devicechange", load);
+    };
+  }, [cameraInfo?.deviceId]);
+
+  const handleCameraInfo = useCallback((info: CameraStreamInfo) => setCameraInfo(info), []);
+
+  // Ganti kamera/setting -> kamera restart, info lama tidak berlaku lagi.
+  const changeCamera = (apply: () => void) => {
+    apply();
+    setCameraInfo(null);
+    setLiveFps(null);
+    setAcceptMismatch(false);
+  };
 
   // CSV sudah diunduh? (tombol lanjut ke test grid baru aktif setelahnya,
   // karena data sesi hilang saat pindah halaman)
@@ -106,6 +231,14 @@ export default function CalibrationSession({ layout, prefill }: CalibrationSessi
   } | null>(null);
   const [gazeModelKind, setGazeModelKind] = useState<GazeModelKind>(DEFAULT_GAZE_MODEL);
   const [demoHref, setDemoHref] = useState<string | null>(null);
+  // Drift correction: hasil percobaan terakhir + hasil test setelah koreksi.
+  const [driftCheck, setDriftCheck] = useState<DriftCheck | null>(null);
+  const [correctedResults, setCorrectedResults] =
+    useState<Record<GazeModelKind, TestRegionResult> | null>(null);
+  const [driftDownloaded, setDriftDownloaded] = useState(false);
+  const [waitText, setWaitText] = useState("");
+  const [exportingModel, setExportingModel] = useState(false);
+  const [exportError, setExportError] = useState<string | null>(null);
 
   // Satu detektor fixation untuk seluruh sesi (dibuat sekali).
   const [fixationDetector] = useState(() => new FixationDetector(FIXATION));
@@ -115,6 +248,18 @@ export default function CalibrationSession({ layout, prefill }: CalibrationSessi
   const stageRef = useRef<Stage>("setup");
   const logRef = useRef<LogRow[]>([]);
   const sessionRef = useRef<SessionInfo | null>(null);
+
+  // Test grid: model dari kalibrasi pasangan, dilatih sekali sebelum titik drift.
+  const modelsRef = useRef<Record<GazeModelKind, GazeModel> | null>(null);
+  // Frame titik drift dipisah dari logRef, jadi tidak masuk CSV & penilaian test.
+  const driftLogRef = useRef<LogRow[]>([]);
+  const driftAttemptRef = useRef(0);
+  const driftCheckRef = useRef<DriftCheck | null>(null);
+
+  // FPS live hanya ditampilkan di layar setup (tidak render ulang saat sesi).
+  const handleLiveFps = useCallback((fps: LiveFps) => {
+    if (stageRef.current === "setup") setLiveFps(fps);
+  }, []);
 
   const changeStage = (next: Stage) => {
     stageRef.current = next;
@@ -134,12 +279,22 @@ export default function CalibrationSession({ layout, prefill }: CalibrationSessi
         pid: session.participantId,
         cal: session.sessionId,
         w: String(session.screenWidthCm),
+        dc: String(session.viewingDistanceConditionCm),
         d: String(session.viewingDistanceCm),
       });
       setTestGridHref(`/test-grid?${q.toString()}`);
     }
 
-    if (session) prepareGaze(session);
+    if (session) {
+      prepareGaze(session);
+
+      const pitch = sessionPitchDeg(logRef.current);
+      if (!isTest) {
+        savePitchBaseline(session.sessionId, pitch);
+      } else if (pitchBaseline !== null && Number.isFinite(pitch)) {
+        setTestPitchChange(pitch - pitchBaseline);
+      }
+    }
 
     // Ubah stage SEBELUM keluar layar penuh agar listener
     // fullscreenchange tidak menganggapnya pembatalan.
@@ -158,13 +313,10 @@ export default function CalibrationSession({ layout, prefill }: CalibrationSessi
       return;
     }
 
-    const set = parseTrainingSet(readTrainingRaw(session.pairedSessionId));
-    const models = set
-      ? GAZE_MODEL_KINDS.map((kind) => [kind, trainGazeModel(set, kind)] as const)
-      : null;
-    if (!models || models.some(([, m]) => !m)) {
+    const models = modelsRef.current;
+    if (!models) {
       setGazeNote(
-        set
+        parseTrainingSet(readTrainingRaw(session.pairedSessionId))
           ? "Frame kalibrasi valid terlalu sedikit untuk melatih model region."
           : "Hasil region tidak tersedia: data kalibrasi pasangan tidak ditemukan di tab ini. " +
               "Jalankan kalibrasi lalu test grid di tab yang sama (lewat tombol \"Lanjut ke Test Grid\")."
@@ -173,9 +325,16 @@ export default function CalibrationSession({ layout, prefill }: CalibrationSessi
     }
 
     const setup = physicalSetupOf(session);
-    const results = Object.fromEntries(
-      models.map(([kind, m]) => [kind, computeTestRegionResult(logRef.current, m!, GAZE_REGION, setup)])
-    ) as Record<GazeModelKind, TestRegionResult>;
+    const evaluate = (offsetOf: (kind: GazeModelKind) => [number, number]) =>
+      Object.fromEntries(
+        GAZE_MODEL_KINDS.map((kind) => [
+          kind,
+          computeTestRegionResult(logRef.current, models[kind], GAZE_REGION, setup, offsetOf(kind)),
+        ])
+      ) as Record<GazeModelKind, TestRegionResult>;
+    const results = evaluate(() => [0, 0]);
+    const drift = driftCheckRef.current?.models;
+    setCorrectedResults(drift ? evaluate((kind) => appliedOffset(drift[kind])) : null);
     setRegionResult({
       results,
       screenW: session.screenW,
@@ -193,16 +352,79 @@ export default function CalibrationSession({ layout, prefill }: CalibrationSessi
 
   const { activeDot, activePointRef } = sequence;
 
+  // Mulai titik utama (13 titik kalibrasi / 12 titik test).
+  const startMainPoints = () => {
+    fixationDetector.reset();
+    setWaitText("Bersiap... tatap titik merah yang akan muncul.");
+    sequence.start(RANDOMIZE_ORDER ? shuffle(layout.points) : [...layout.points]);
+  };
+
+  // Satu percobaan titik drift selesai: ulangi jika perlu, lalu lanjut ke test.
+  const finishDriftAttempt = () => {
+    driftSequence.stop();
+    const session = sessionRef.current;
+    if (!session || stageRef.current !== "calibrating") return;
+
+    const attempt = driftAttemptRef.current;
+    const check = computeDriftCheck(
+      driftLogRef.current.filter((r) => r.point.order === attempt),
+      modelsRef.current,
+      physicalSetupOf(session),
+      attempt
+    );
+    driftCheckRef.current = check;
+
+    if (needsDriftRetry(check)) {
+      startDriftAttempt("Sekali lagi... tatap titik merah di tengah layar.");
+    } else {
+      setDriftCheck(check);
+      startMainPoints();
+    }
+  };
+
+  // Pengatur terpisah, supaya urutan 12 titik test tidak berubah.
+  const driftSequence = usePointSequence({
+    pointDurationMs: POINT_DURATION_MS,
+    preStartDelayMs: PRE_START_DELAY_MS,
+    onFinish: finishDriftAttempt,
+  });
+  const { activeDot: driftDot, activePointRef: driftPointRef } = driftSequence;
+
+  const startDriftAttempt = (text: string) => {
+    driftAttemptRef.current += 1;
+    fixationDetector.reset();
+    setWaitText(text);
+    driftSequence.start([DRIFT.point]);
+  };
+
   // Pencatatan setiap frame (termasuk frame tidak valid)
   const handleFrame = useCallback(
     (frame: EyeTrackingFrame) => {
+      // Layar setup test grid: bandingkan pitch kepala dengan saat kalibrasi.
+      // Selama titik tampil tidak ada peringatan, agar peserta tidak terganggu.
+      if (stageRef.current === "setup" && pitchBaseline !== null) {
+        if (frame.faceValid) {
+          pitchMonitor.push(frame.timestamp, headPitchDeg(frame.facialTransformationMatrix));
+        } else {
+          pitchMonitor.reset();
+        }
+        if (frame.timestamp - lastPitchUpdateRef.current >= HEAD_POSE.liveUpdateMs) {
+          lastPitchUpdateRef.current = frame.timestamp;
+          setLivePitch(pitchMonitor.value());
+        }
+      }
+
       if (stageRef.current !== "calibrating") return;
 
       // Detektor tetap diberi frame selama jeda awal (sebelum titik pertama)
       // agar jendelanya sudah terisi saat titik muncul.
       const fixation = fixationDetector.update(frame);
 
-      const point = activePointRef.current;
+      const driftPoint = driftPointRef.current;
+      // Untuk titik drift, point_order = nomor percobaan (1, 2, ...).
+      const point = driftPoint
+        ? { ...driftPoint, order: driftAttemptRef.current }
+        : activePointRef.current;
       if (!point) return;
 
       const tInPoint = frame.timestamp - point.onset;
@@ -216,7 +438,7 @@ export default function CalibrationSession({ layout, prefill }: CalibrationSessi
           ? "transition"
           : "fixation";
 
-      logRef.current.push({
+      (driftPoint ? driftLogRef : logRef).current.push({
         frame,
         point,
         tInPoint,
@@ -229,15 +451,17 @@ export default function CalibrationSession({ layout, prefill }: CalibrationSessi
         isFullscreen: !!document.fullscreenElement,
       });
     },
-    [activePointRef, fixationDetector]
+    [activePointRef, driftPointRef, fixationDetector, pitchBaseline, pitchMonitor]
   );
 
   const abortCalibration = (reason: string) => {
     if (stageRef.current !== "calibrating") return;
 
     sequence.stop();
+    driftSequence.stop();
     fixationDetector.reset();
     logRef.current = []; // data sesi yang tidak lengkap dibuang
+    driftLogRef.current = [];
     setMessage(reason);
     changeStage("aborted");
     exitFullscreen();
@@ -258,17 +482,46 @@ export default function CalibrationSession({ layout, prefill }: CalibrationSessi
       return;
     }
 
-    const widthCm = Number(screenWidthCm.replace(",", "."));
+    const widthCm = parseNum(widthText);
     const sw = PHYSICAL_SETUP.screenWidthCm;
     if (!Number.isFinite(widthCm) || widthCm < sw.min || widthCm > sw.max) {
       setMessage(`Isi lebar layar dalam cm (${sw.min}–${sw.max} cm).`);
       return;
     }
 
-    const distanceCm = Number(viewingDistanceCm.replace(",", "."));
-    const vd = PHYSICAL_SETUP.viewingDistanceCm;
-    if (!Number.isFinite(distanceCm) || distanceCm < vd.min || distanceCm > vd.max) {
-      setMessage(`Isi jarak mata ke layar dalam cm (${vd.min}–${vd.max} cm).`);
+    if (!viewingDistanceRangeOf(conditionCm)) {
+      setMessage("Pilih kondisi jarak 45, 55, atau 65 cm.");
+      return;
+    }
+    const distanceCm = typedDistance;
+    if (!isViewingDistanceInCondition(conditionCm, distanceCm)) {
+      setMessage(
+        `Isi jarak aktual mata ke layar hasil ukur. Untuk kondisi ${conditionCm} cm, ` +
+          `jaraknya harus ${viewingDistanceRangeLabel(conditionCm)} cm.`
+      );
+      return;
+    }
+
+    if (!cameraType) {
+      setMessage("Pilih jenis kamera yang diuji.");
+      return;
+    }
+    if (!cameraInfo) {
+      setMessage("Kamera belum siap. Tunggu sampai setting kamera tampil.");
+      return;
+    }
+    if (pairedSetup && !pairedCameraMatch) {
+      setMessage(
+        "Kamera atau setting yang didapat tidak sama dengan saat kalibrasi. " +
+          "Pastikan webcam yang sama terhubung, lalu muat ulang halaman."
+      );
+      return;
+    }
+    if (!pairedSetup && !cameraMatch && !acceptMismatch) {
+      setMessage(
+        "Setting yang didapat kamera tidak sama dengan pilihan. Ganti pilihan, " +
+          "atau centang \"tetap lanjut\"."
+      );
       return;
     }
 
@@ -294,30 +547,84 @@ export default function CalibrationSession({ layout, prefill }: CalibrationSessi
       screenH: window.screen.height,
       devicePixelRatio: window.devicePixelRatio,
       screenWidthCm: widthCm,
+      viewingDistanceConditionCm: conditionCm,
       viewingDistanceCm: distanceCm,
+      camera: cameraSessionInfo(cameraType, cameraInfo, requested.width, requested.height, frameRate),
     };
     setSessionId(sessionRef.current.sessionId);
+    setSessionInfo(sessionRef.current);
+
+    // Setup kalibrasi disimpan agar test grid & demo memakai kamera/setting yang sama.
+    if (!isTest) {
+      saveSessionSetup(sessionRef.current.sessionId, {
+        version: 1,
+        cameraType,
+        deviceId: cameraInfo.deviceId,
+        resolution,
+        frameRate,
+        trackWidth: cameraInfo.width,
+        trackHeight: cameraInfo.height,
+        trackFrameRate: cameraInfo.frameRate,
+        screenWidthCm: widthCm,
+        viewingDistanceConditionCm: conditionCm,
+        viewingDistanceCm: distanceCm,
+      });
+    }
 
     fixationDetector.reset();
     logRef.current = [];
+    resetDrift();
     setSummary(null);
     setDownloaded(false);
     setTestGridHref(null);
     setGazeNote(null);
     setRegionResult(null);
     setDemoHref(null);
+    setTestPitchChange(null);
+    setExportError(null);
 
     changeStage("calibrating");
 
-    sequence.start(
-      RANDOMIZE_ORDER ? shuffle(layout.points) : [...layout.points]
-    );
+    if (isTest && DRIFT.enabled) {
+      // Model dilatih sebelum titik drift tampil, karena pelatihan menahan
+      // pemrosesan frame sebentar.
+      modelsRef.current = trainPairedModels();
+      startDriftAttempt("Bersiap... tatap titik merah di tengah layar.");
+    } else {
+      if (isTest) modelsRef.current = trainPairedModels();
+      startMainPoints();
+    }
+  };
+
+  // Ketiga model dari kalibrasi pasangan; null jika data latih tidak ada/kurang.
+  const trainPairedModels = (): Record<GazeModelKind, GazeModel> | null => {
+    const set = parseTrainingSet(readTrainingRaw(pairedSessionId));
+    if (!set) return null;
+    const models: Partial<Record<GazeModelKind, GazeModel>> = {};
+    for (const kind of GAZE_MODEL_KINDS) {
+      const model = trainGazeModel(set, kind);
+      if (!model) return null;
+      models[kind] = model;
+    }
+    return models as Record<GazeModelKind, GazeModel>;
+  };
+
+  const resetDrift = () => {
+    modelsRef.current = null;
+    driftLogRef.current = [];
+    driftAttemptRef.current = 0;
+    driftCheckRef.current = null;
+    setDriftCheck(null);
+    setCorrectedResults(null);
+    setDriftDownloaded(false);
   };
 
   const resetCalibration = () => {
     sequence.stop();
+    driftSequence.stop();
     fixationDetector.reset();
     logRef.current = [];
+    resetDrift();
     sessionRef.current = null;
     setSessionId(null);
     setSummary(null);
@@ -327,6 +634,10 @@ export default function CalibrationSession({ layout, prefill }: CalibrationSessi
     setGazeNote(null);
     setRegionResult(null);
     setDemoHref(null);
+    setTestPitchChange(null);
+    setExportError(null);
+    pitchMonitor.reset();
+    setLivePitch(null);
     changeStage("setup");
   };
 
@@ -349,8 +660,71 @@ export default function CalibrationSession({ layout, prefill }: CalibrationSessi
     setDownloaded(true);
   };
 
+  // CSV evaluasi per frame untuk model yang sedang dipilih (untuk Tobii & dashboard).
+  const downloadEvaluationCSV = () => {
+    const session = sessionRef.current;
+    if (!session || !regionResult) return;
+    downloadCsv(
+      buildTestEvaluationCsv(
+        regionResult.results[gazeModelKind],
+        session,
+        gazeModelKind,
+        driftCheck && correctedResults
+          ? { check: driftCheck, corrected: correctedResults[gazeModelKind] }
+          : null
+      ),
+      `test-evaluation_${session.layoutId}_${session.sessionId}_${gazeModelKind}.csv`
+    );
+  };
+
+  // CSV frame titik drift (semua percobaan). Awalan "drift_" supaya tidak
+  // terbaca notebook sebagai data kalibrasi atau test.
+  const downloadDriftCSV = () => {
+    const session = sessionRef.current;
+    if (!session || driftLogRef.current.length === 0) {
+      alert("Belum ada data titik drift.");
+      return;
+    }
+    downloadCsv(
+      buildCalibrationCsv(driftLogRef.current, { ...session, layoutId: "DRIFT1" }),
+      `drift_DRIFT1_${session.sessionId}.csv`
+    );
+    setDriftDownloaded(true);
+  };
+
+  // Simpan model sesi kalibrasi ini ke JSON (format sama dengan gaze_pipeline.py).
+  const downloadModels = () => {
+    const session = sessionRef.current;
+    if (!session || isTest) return;
+    const set = buildTrainingSet(logRef.current, session.sessionId, session.layoutId);
+    setExportError(null);
+    setExportingModel(true);
+    // Beri waktu browser menampilkan status sebelum pelatihan dimulai,
+    // karena pelatihan SVR & MLP menahan tampilan sebentar.
+    window.setTimeout(() => {
+      try {
+        const bundle = buildModelBundle(set, session);
+        if (bundle) {
+          downloadText(
+            JSON.stringify(bundle),
+            `model_${session.layoutId}_${session.sessionId}.json`,
+            "application/json"
+          );
+        } else {
+          setExportError("Frame kalibrasi valid terlalu sedikit untuk melatih model.");
+        }
+      } catch (err) {
+        console.error("Ekspor model gagal:", err);
+        setExportError("Model gagal dibuat. Data CSV tidak terpengaruh.");
+      } finally {
+        setExportingModel(false);
+      }
+    }, 50);
+  };
+
   // RENDER
   const isCalibrating = stage === "calibrating";
+  const visibleDot = driftDot ?? activeDot;
 
   return (
     <main
@@ -373,7 +747,13 @@ export default function CalibrationSession({ layout, prefill }: CalibrationSessi
       >
         <div className="w-full max-w-3xl">
           <WebcamFaceLandmarker
+            deviceId={deviceId}
+            requestedWidth={requested.width}
+            requestedHeight={requested.height}
+            requestedFrameRate={frameRate}
             showPreview={stage === "setup"}
+            onCameraInfo={handleCameraInfo}
+            onLiveFps={handleLiveFps}
             onFaceValidChange={setFaceIsValid}
             onFrame={handleFrame}
           />
@@ -435,37 +815,99 @@ export default function CalibrationSession({ layout, prefill }: CalibrationSessi
               />
             </label>
 
-            <div className="mb-4 grid grid-cols-2 gap-3 text-left">
+            {isTest && pairedSessionId && !pairedSetup && (
+              <p className="mb-4 rounded-lg bg-amber-50 p-3 text-left text-xs text-amber-900">
+                Setting kamera dari kalibrasi tidak ditemukan di tab ini. Pilih kamera,
+                jenis kamera, resolusi, FPS, dan jarak yang SAMA PERSIS dengan kalibrasi.
+              </p>
+            )}
+            {locked && (
+              <p className="mb-4 rounded-lg bg-gray-50 p-3 text-left text-xs text-gray-600">
+                Kamera, setting, dan jarak dikunci sama dengan sesi kalibrasi.
+              </p>
+            )}
+
+            <CameraSetupPanel
+              devices={devices}
+              deviceId={deviceId || cameraInfo?.deviceId || ""}
+              onDeviceChange={(id) => changeCamera(() => setDeviceIdSel(id))}
+              cameraType={cameraType}
+              onCameraTypeChange={setCameraTypeSel}
+              resolution={resolution}
+              onResolutionChange={(r) => changeCamera(() => setResolutionSel(r))}
+              frameRate={frameRate}
+              onFrameRateChange={(fps) => changeCamera(() => setFrameRateSel(fps))}
+              locked={locked}
+              info={cameraInfo}
+              liveFps={liveFps}
+              settingsMatch={cameraMatch}
+            />
+
+            {!locked && cameraInfo && !cameraMatch && (
+              <label className="mb-4 flex items-start gap-2 text-left text-xs text-gray-700">
+                <input
+                  type="checkbox"
+                  checked={acceptMismatch}
+                  onChange={(e) => setAcceptMismatch(e.target.checked)}
+                  className="mt-0.5"
+                />
+                Tetap lanjut dengan setting yang didapat kamera (tercatat tidak sesuai).
+              </label>
+            )}
+            {locked && cameraInfo && !pairedCameraMatch && (
+              <p className="mb-4 rounded-lg bg-red-50 p-2 text-left text-xs text-red-800">
+                Setting yang didapat kamera tidak sama dengan saat kalibrasi.
+              </p>
+            )}
+
+            <div className="mb-4 grid grid-cols-1 gap-3 text-left sm:grid-cols-3">
               <label className="block text-sm font-medium text-gray-700">
                 Lebar layar (cm)
                 <input
                   type="number"
                   inputMode="decimal"
                   step="0.1"
-                  value={screenWidthCm}
+                  value={widthText}
                   onChange={(e) => setScreenWidthCm(e.target.value)}
+                  disabled={locked}
                   placeholder="contoh: 34.5"
-                  className="mt-1 w-full rounded-lg border border-gray-300 px-3 py-2 font-normal"
+                  className="mt-1 w-full rounded-lg border border-gray-300 px-3 py-2 font-normal disabled:bg-gray-100"
                 />
               </label>
               <label className="block text-sm font-medium text-gray-700">
-                Jarak mata–layar (cm)
+                Kondisi jarak
+                <select
+                  value={conditionText}
+                  onChange={(e) => setDistanceConditionSel(e.target.value)}
+                  disabled={locked}
+                  className="mt-1 w-full rounded-lg border border-gray-300 px-2 py-2 font-normal disabled:bg-gray-100"
+                >
+                  {PHYSICAL_SETUP.viewingDistanceConditionsCm.map((c) => (
+                    <option key={c} value={c}>
+                      {c} cm ({viewingDistanceRangeLabel(c)})
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="block text-sm font-medium text-gray-700">
+                Jarak aktual (cm)
                 <input
                   type="number"
                   inputMode="decimal"
-                  step="1"
-                  value={viewingDistanceCm}
-                  onChange={(e) => setViewingDistanceCm(e.target.value)}
-                  className="mt-1 w-full rounded-lg border border-gray-300 px-3 py-2 font-normal"
+                  step="0.5"
+                  value={distanceText}
+                  onChange={(e) => setViewingDistanceSel(e.target.value)}
+                  disabled={locked}
+                  placeholder={viewingDistanceRangeLabel(conditionCm)}
+                  className="mt-1 w-full rounded-lg border border-gray-300 px-3 py-2 font-normal disabled:bg-gray-100"
                 />
               </label>
             </div>
 
-            {distanceOutsideProtocol && (
-              <p className="mb-4 rounded-lg bg-amber-50 p-2 text-left text-xs text-amber-900">
-                Jarak {viewingDistanceCm} cm di luar protokol ({recDist.min}–
-                {recDist.max} cm). Sesi tetap bisa dimulai, tetapi sebaiknya atur
-                ulang posisi duduk.
+            {distanceOutsideCondition && (
+              <p className="mb-4 rounded-lg bg-red-50 p-2 text-left text-xs text-red-800">
+                Jarak {distanceText} cm tidak masuk kondisi {conditionCm} cm (
+                {viewingDistanceRangeLabel(conditionCm)} cm). Atur ulang posisi duduk.
               </p>
             )}
 
@@ -477,11 +919,15 @@ export default function CalibrationSession({ layout, prefill }: CalibrationSessi
                   kanan dengan penggaris.
                 </li>
                 <li>
-                  Jarak: atur kursi hingga jarak mata ke layar{" "}
-                  {recDist.min}–{recDist.max} cm, ukur dengan meteran, lalu isi
-                  nilai sebenarnya.
+                  Jarak: pilih kondisi 45, 55, atau 65 cm, atur kursi, ukur jarak
+                  mata ke layar dengan meteran, lalu isi nilai sebenarnya
+                  (45 → 41–50, 55 → 51–60, 65 → 61–70 cm).
                 </li>
-                <li>Pertahankan posisi duduk selama kalibrasi.</li>
+                <li>
+                  Kamera: pastikan setting yang didapat sesuai pilihan dan FPS
+                  kamera terukur stabil (cahaya cukup, charger terpasang).
+                </li>
+                <li>Pertahankan posisi duduk selama sesi.</li>
               </ol>
             </div>
 
@@ -496,6 +942,23 @@ export default function CalibrationSession({ layout, prefill }: CalibrationSessi
                 </p>
               )}
             </div>
+
+            {isTest && DRIFT.enabled && (
+              <p className="mb-4 rounded-lg bg-blue-50 p-3 text-left text-xs text-blue-900">
+                Sebelum {pointCount} titik test, akan muncul <strong>1 titik di tengah layar</strong>{" "}
+                (drift correction). Tatap sampai hilang dan jangan menggerakkan kepala. Titik ini
+                bisa muncul sekali lagi.
+              </p>
+            )}
+
+            {isTest && pairedSessionId && (
+              <PitchCheck
+                baseline={pitchBaseline}
+                change={
+                  pitchBaseline !== null && livePitch !== null ? livePitch - pitchBaseline : null
+                }
+              />
+            )}
 
             {message && (
               <p className="mb-4 text-sm text-red-500">{message}</p>
@@ -521,16 +984,16 @@ export default function CalibrationSession({ layout, prefill }: CalibrationSessi
           ===================================== */}
       {isCalibrating && (
         <div className="fixed inset-0 z-20 bg-gray-100">
-          {activeDot ? (
+          {visibleDot ? (
             <CalibrationDot
-              key={activeDot.order}
-              x={activeDot.x}
-              y={activeDot.y}
+              key={driftDot ? "drift" : visibleDot.order}
+              x={visibleDot.x}
+              y={visibleDot.y}
             />
           ) : (
             <div className="flex h-full items-center justify-center">
               <p className="text-lg text-gray-500">
-                Bersiap... tatap titik merah yang akan muncul.
+                {waitText}
               </p>
             </div>
           )}
@@ -575,9 +1038,29 @@ export default function CalibrationSession({ layout, prefill }: CalibrationSessi
           onReset={resetCalibration}
           resetLabel={`Ulangi ${sessionLabel}`}
           downloaded={downloaded}
+          nextReady={downloaded && (!driftCheck || driftDownloaded)}
           nextHref={(isTest ? demoHref && `${demoHref}&model=${gazeModelKind}` : testGridHref) ?? undefined}
           nextLabel={isTest ? "Coba Demo Region" : "Lanjut ke Test Grid"}
         >
+          {sessionInfo && <CameraSummary session={sessionInfo} summary={summary} />}
+          {testPitchChange !== null && <PitchResult change={testPitchChange} />}
+          {!isTest && (
+            <div className="mb-6 text-sm">
+              <button
+                type="button"
+                onClick={downloadModels}
+                disabled={exportingModel}
+                className="rounded-lg border border-blue-600 px-4 py-2 font-medium text-blue-700 hover:bg-blue-50 disabled:cursor-wait disabled:opacity-60"
+              >
+                {exportingModel ? "Melatih model..." : "Simpan model (JSON)"}
+              </button>
+              <p className="mt-1 text-xs text-gray-500">
+                Opsional. Berisi model Ridge, SVR, dan MLP dari kalibrasi ini, dan bisa dibaca
+                gaze_pipeline.py. Tetap unduh CSV sebagai data utama.
+              </p>
+              {exportError && <p className="mt-1 text-xs text-red-600">{exportError}</p>}
+            </div>
+          )}
           {regionResult && (
             <TestRegionResultView
               results={regionResult.results}
@@ -587,11 +1070,134 @@ export default function CalibrationSession({ layout, prefill }: CalibrationSessi
               onSelect={setGazeModelKind}
             />
           )}
+          {regionResult && (
+            <div className="mb-6 -mt-3 text-sm">
+              <button
+                type="button"
+                onClick={downloadEvaluationCSV}
+                className="rounded-lg border border-blue-600 px-4 py-2 font-medium text-blue-700 hover:bg-blue-50"
+              >
+                Unduh evaluasi per frame – {GAZE_MODELS[gazeModelKind].label} (CSV)
+              </button>
+              <p className="mt-1 text-xs text-gray-500">
+                Berisi tebakan model per frame + timestamp untuk dicocokkan dengan data Tobii,
+                dan bisa dibuka di dashboard.
+              </p>
+            </div>
+          )}
+          {driftCheck && (
+            <DriftResultView
+              check={driftCheck}
+              raw={regionResult?.results ?? null}
+              corrected={correctedResults}
+              downloaded={driftDownloaded}
+              onDownload={downloadDriftCSV}
+            />
+          )}
           {gazeNote && (
             <p className="mb-4 rounded-lg bg-amber-50 p-3 text-sm text-amber-900">{gazeNote}</p>
           )}
         </SessionSummaryCard>
       )}
     </main>
+  );
+}
+
+const fmtPitchChange = (v: number) =>
+  `${v >= 0 ? "+" : "−"}${Math.abs(v).toFixed(1).replace(".", ",")}°`;
+const isPitchChanged = (v: number) => Math.abs(v) > HEAD_POSE.maxPitchChangeDeg;
+
+// Layar setup test grid: pitch kepala sekarang dibanding saat kalibrasi.
+// Hanya peringatan, tidak menghalangi tombol mulai.
+function PitchCheck({ baseline, change }: { baseline: number | null; change: number | null }) {
+  if (baseline === null || change === null) {
+    return (
+      <p className="mb-4 rounded-lg bg-gray-50 p-3 text-left text-xs text-gray-600">
+        {baseline === null
+          ? "Perubahan pose kepala tidak bisa dicek: data pose kalibrasi tidak ada di tab ini."
+          : "Mengukur pose kepala..."}
+      </p>
+    );
+  }
+  const changed = isPitchChanged(change);
+  return (
+    <p
+      className={`mb-4 rounded-lg p-3 text-left text-xs ${
+        changed ? "bg-amber-50 text-amber-900" : "bg-green-50 text-green-900"
+      }`}
+    >
+      {changed ? "⚠" : "✓"} Pose kepala dibanding kalibrasi: {fmtPitchChange(change)} (batas ±
+      {HEAD_POSE.maxPitchChangeDeg}°).
+      {changed &&
+        ` Kepala lebih ${change > 0 ? "menunduk" : "mendongak"} daripada saat kalibrasi. ` +
+          "Kembalikan posisi duduk sambil menatap tengah layar sebelum mulai."}
+    </p>
+  );
+}
+
+// Ringkasan test grid: perubahan median pitch dari kalibrasi ke test.
+function PitchResult({ change }: { change: number }) {
+  const changed = isPitchChanged(change);
+  return (
+    <p
+      className={`mb-6 rounded-lg p-3 text-sm ${
+        changed ? "bg-amber-50 text-amber-900" : "bg-gray-50 text-gray-700"
+      }`}
+    >
+      {changed ? "⚠" : "✓"} Perubahan pose kepala (pitch) kalibrasi → test:{" "}
+      {fmtPitchChange(change)} (batas ±{HEAD_POSE.maxPitchChangeDeg}°).
+      {changed &&
+        ` Kepala lebih ${change > 0 ? "menunduk" : "mendongak"}, sehingga tebakan rawan ` +
+          "bergeser ke atas atau bawah. Catat, lalu ikuti aturan pengulangan sesi."}
+    </p>
+  );
+}
+
+// Ringkasan setting kamera & FPS sesi (dipilih vs didapat vs terukur).
+function CameraSummary({ session, summary }: { session: SessionInfo; summary: SessionSummary }) {
+  const c = session.camera;
+  const n = (v: number | undefined, d = 0) =>
+    typeof v === "number" && Number.isFinite(v) ? v.toFixed(d) : "-";
+  const cameraFpsLow =
+    Number.isFinite(summary.cameraFps) &&
+    typeof c.trackFrameRate === "number" &&
+    summary.cameraFps < c.trackFrameRate * 0.85;
+  return (
+    <section className="mb-6 rounded-lg border border-gray-200 p-4 text-sm">
+      <h2 className="mb-2 text-lg font-semibold text-black">Kamera & FPS sesi ini</h2>
+      <p className="mb-2 text-xs text-gray-500">
+        {c.label || "Kamera"} · jenis: {c.cameraType} · jarak {session.viewingDistanceConditionCm} cm
+        (aktual {session.viewingDistanceCm} cm)
+      </p>
+      <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+        <div className="rounded-lg bg-gray-50 p-3">
+          <p className="text-gray-500">Dipilih</p>
+          <p className="font-semibold text-black">
+            {c.requestedWidth}×{c.requestedHeight} / {c.requestedFrameRate} FPS
+          </p>
+        </div>
+        <div className={`rounded-lg p-3 ${c.settingsMatch ? "bg-gray-50" : "bg-red-50"}`}>
+          <p className="text-gray-500">Didapat {c.settingsMatch ? "✓" : "⚠"}</p>
+          <p className="font-semibold text-black">
+            {n(c.trackWidth)}×{n(c.trackHeight)} / {n(c.trackFrameRate, 1)} FPS
+          </p>
+        </div>
+        <div className={`rounded-lg p-3 ${cameraFpsLow ? "bg-amber-50" : "bg-gray-50"}`}>
+          <p className="text-gray-500">FPS kamera terukur</p>
+          <p className="font-semibold text-black">
+            {Number.isFinite(summary.cameraFps) ? summary.cameraFps.toFixed(1) : "tidak terukur"}
+          </p>
+        </div>
+        <div className="rounded-lg bg-gray-50 p-3">
+          <p className="text-gray-500">FPS diproses</p>
+          <p className="font-semibold text-black">{n(summary.processedFps, 1)}</p>
+        </div>
+      </div>
+      {cameraFpsLow && (
+        <p className="mt-2 text-xs text-amber-800">
+          FPS kamera lebih rendah dari setting. Penyebab umum: cahaya kurang (exposure otomatis).
+        </p>
+      )}
+    </section>
   );
 }

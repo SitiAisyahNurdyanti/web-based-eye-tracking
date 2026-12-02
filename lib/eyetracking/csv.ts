@@ -1,15 +1,67 @@
 // File untuk susun & download CSV
 
-import { EYE_INDICES, IRIS_INDICES, POSE_CONDITION } from "./config";
+import type { GazeModelKind } from "@/lib/eyetracking/config";
+import { appliedOffset, type DriftCheck } from "@/lib/gaze/drift";
+import type { TestRegionResult } from "@/lib/gaze/testResult";
+
+import { EYE_INDICES, IRIS_INDICES, POSE_CONDITION, viewingDistanceRangeOf } from "./config";
+import { cameraFpsOf } from "./summary";
 import type { LogRow, SessionInfo } from "./types";
 
-function fmt(v: number | boolean | string) : string {
-    if (typeof v === "boolean") return v ? "true" : "false";
-    if (typeof v === "number") return Number.isFinite(v) ? String(v) : "";
-    return v
+type Cell = number | boolean | string | null | undefined;
+
+// Nilai kosong/NaN -> "", teks dengan koma/kutip/baris baru diberi tanda kutip.
+function fmt(v: Cell): string {
+  if (v === null || v === undefined) return "";
+  if (typeof v === "boolean") return v ? "true" : "false";
+  if (typeof v === "number") return Number.isFinite(v) ? String(v) : "";
+  return /[",\n\r]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v;
+}
+
+// Kolom setting kamera & jarak, sama untuk CSV raw dan CSV evaluasi.
+// Nama kolom mengikuti dashboard (repo rekan) agar bisa langsung dibaca.
+const SESSION_SETUP_HEADERS = [
+  "camera_type",
+  "camera_label",
+  "requested_video_w",
+  "requested_video_h",
+  "requested_frame_rate_fps",
+  "track_settings_video_w",
+  "track_settings_video_h",
+  "track_settings_frame_rate_fps",
+  "camera_max_video_w",
+  "camera_max_video_h",
+  "camera_max_frame_rate_fps",
+  "camera_settings_match",
+  "viewing_distance_condition_cm",
+  "viewing_distance_range_min_cm",
+  "viewing_distance_range_max_cm",
+];
+
+function sessionSetupValues(session: SessionInfo): Cell[] {
+  const c = session.camera;
+  const range = viewingDistanceRangeOf(session.viewingDistanceConditionCm);
+  return [
+    c.cameraType,
+    c.label,
+    c.requestedWidth,
+    c.requestedHeight,
+    c.requestedFrameRate,
+    c.trackWidth,
+    c.trackHeight,
+    c.trackFrameRate,
+    c.maxWidth,
+    c.maxHeight,
+    c.maxFrameRate,
+    c.settingsMatch,
+    session.viewingDistanceConditionCm,
+    range ? range.min : undefined, // rentang (min, max]: mis. 45 -> (40, 50] = 41–50 cm
+    range ? range.max : undefined,
+  ];
 }
 
 // Skema kolom tetap untuk raw log kalibrasi.
+// Kolom baru selalu ditambahkan di AKHIR agar urutan kolom lama tidak berubah.
 export function buildCalibrationCsv(rows: LogRow[], session: SessionInfo): string {
   const headers: string[] = [
     "participant_id",
@@ -63,9 +115,24 @@ export function buildCalibrationCsv(rows: LogRow[], session: SessionInfo): strin
     headers.push(`matrix_${i}`);
   }
 
+  // Tambahan 29 Nov 2026: setting kamera, FPS, dan kondisi jarak.
+  headers.push(
+    ...SESSION_SETUP_HEADERS,
+    // Per frame: hitungan kumulatif frame dari kamera (selisih - 1 = frame terlewat)
+    "camera_frame_count",
+    // Per sesi (sama untuk semua baris):
+    "measured_delivered_frame_rate_fps", // FPS kamera (frame yang dikirim kamera)
+    "measured_processed_frame_rate_fps" // FPS olahan (frame yang diproses MediaPipe)
+  );
+
+  const setup = sessionSetupValues(session);
+  const durationMs = rows.length > 1 ? rows[rows.length - 1].frame.timestamp - rows[0].frame.timestamp : 0;
+  const processedFps = durationMs > 0 ? ((rows.length - 1) * 1000) / durationMs : NaN;
+  const cameraFps = cameraFpsOf(rows);
+
   const lines = rows.map((r) => {
     const f = r.frame;
-    const values: (number | boolean | string)[] = [
+    const values: Cell[] = [
       session.participantId,
       session.sessionId,
       POSE_CONDITION,
@@ -110,6 +177,7 @@ export function buildCalibrationCsv(rows: LogRow[], session: SessionInfo): strin
     for (const lm of f.eyeLandmarks) values.push(lm.x, lm.y, lm.z);
     for (const lm of f.irisLandmarks) values.push(lm.x, lm.y, lm.z);
     values.push(...f.facialTransformationMatrix);
+    values.push(...setup, f.cameraFrameCount, cameraFps, processedFps);
 
     return values.map(fmt).join(",");
   });
@@ -117,8 +185,132 @@ export function buildCalibrationCsv(rows: LogRow[], session: SessionInfo): strin
   return [headers.join(","), ...lines].join("\n");
 }
 
+// CSV evaluasi test grid untuk satu model: 1 baris "summary" + 1 baris per
+// frame yang dinilai. timestamp_ms (epoch ms) dipakai untuk mencocokkan
+// dengan data Tobii. Format "record_type" dibaca dashboard Streamlit.
+// Kolom lama selalu berisi tebakan ASLI. Hasil drift correction ada di kolom
+// tambahan di akhir (drift_* dan corrected_*), kosong jika tidak tersedia.
+export function buildTestEvaluationCsv(
+  result: TestRegionResult,
+  session: SessionInfo,
+  modelKind: GazeModelKind,
+  drift: { check: DriftCheck; corrected: TestRegionResult } | null = null
+): string {
+  const headers = [
+    "record_type",
+    "participant_id",
+    "test_session_id",
+    "paired_calibration_session_id",
+    "model_version",
+    ...SESSION_SETUP_HEADERS,
+    "actual_viewing_distance_cm",
+    "screen_width_cm",
+    "region_cols",
+    "region_rows",
+    "point_hit_pct",
+    "frame_hit_pct",
+    "mean_error_deg",
+    "n_valid_test_frames",
+    "n_training_frames",
+    "frame_index",
+    "timestamp_ms",
+    "point_id",
+    "target_x",
+    "target_y",
+    "predicted_gaze_x",
+    "predicted_gaze_y",
+    "predicted_region_col",
+    "predicted_region_row",
+    "frame_hit",
+    "frame_error_deg",
+    // Tambahan 1 Des 2026: drift correction
+    "drift_attempt",
+    "drift_n_frames",
+    "drift_status",
+    "drift_offset_x",
+    "drift_offset_y",
+    "drift_offset_deg",
+    "drift_applied_x",
+    "drift_applied_y",
+    "corrected_point_hit_pct",
+    "corrected_frame_hit_pct",
+    "corrected_mean_error_deg",
+    "corrected_gaze_x",
+    "corrected_gaze_y",
+    "corrected_frame_hit",
+    "corrected_frame_error_deg",
+  ];
+  const common: Cell[] = [
+    session.participantId,
+    session.sessionId,
+    session.pairedSessionId,
+    modelKind,
+    ...sessionSetupValues(session),
+    session.viewingDistanceCm,
+    session.screenWidthCm,
+    result.grid.cols,
+    result.grid.rows,
+    result.pointHitPct,
+    result.frameHitPct,
+    result.meanErrorDeg,
+    result.nFrames,
+    result.nTrain,
+  ];
+  const nFrameCols = 11;
+  const nCorrectedFrameCols = 4;
+  const m = drift?.check.models?.[modelKind];
+  const corrected = drift?.corrected;
+  const applied = m ? appliedOffset(m) : null;
+  const driftCommon: Cell[] = [
+    drift?.check.attempt,
+    drift?.check.nFrames,
+    m?.status,
+    m?.offset?.[0],
+    m?.offset?.[1],
+    m?.offsetDeg,
+    applied?.[0],
+    applied?.[1],
+    corrected?.pointHitPct,
+    corrected?.frameHitPct,
+    corrected?.meanErrorDeg,
+  ];
+  const summaryRow: Cell[] = [
+    "summary",
+    ...common,
+    ...Array<Cell>(nFrameCols).fill(""),
+    ...driftCommon,
+    ...Array<Cell>(nCorrectedFrameCols).fill(""),
+  ];
+  // Hasil asli dan terkoreksi dihitung dari baris yang sama, jadi urutannya sama.
+  const frameRows = result.framePredictions.map((p, i): Cell[] => [
+    "frame",
+    ...common,
+    p.frameIndex,
+    p.timestampMs.toFixed(3),
+    p.pointId,
+    p.targetX,
+    p.targetY,
+    p.predictedX,
+    p.predictedY,
+    p.predictedRegion ? p.predictedRegion.col + 1 : "",
+    p.predictedRegion ? p.predictedRegion.row + 1 : "",
+    p.hit,
+    p.errorDeg,
+    ...driftCommon,
+    corrected?.framePredictions[i]?.predictedX,
+    corrected?.framePredictions[i]?.predictedY,
+    corrected?.framePredictions[i]?.hit,
+    corrected?.framePredictions[i]?.errorDeg,
+  ]);
+  return [headers, summaryRow, ...frameRows].map((r) => r.map(fmt).join(",")).join("\n");
+}
+
 export function downloadCsv(csv: string, filename: string): void {
-  const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
+  downloadText(csv, filename, "text/csv;charset=utf-8;");
+}
+
+export function downloadText(text: string, filename: string, mimeType: string): void {
+  const blob = new Blob([text], { type: mimeType });
   const url = URL.createObjectURL(blob);
 
   const link = document.createElement("a");
@@ -127,5 +319,6 @@ export function downloadCsv(csv: string, filename: string): void {
   document.body.appendChild(link);
   link.click();
   document.body.removeChild(link);
-  URL.revokeObjectURL(url);
+  // Beri waktu browser memulai unduhan sebelum URL dilepas.
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }

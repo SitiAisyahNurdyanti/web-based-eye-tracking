@@ -1,0 +1,4 @@
+# Data peserta tidak di-commit (privasi & ukuran file)
+data/*
+!data/.gitkeep
+__pycache__/

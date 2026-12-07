@@ -1,0 +1,19 @@
+{
+  "ridge": {
+    "degree": 1,
+    "alpha": 10.0
+  },
+  "svr": {
+    "C": 0.3,
+    "epsilon": 0.02,
+    "gamma": 0.005
+  },
+  "mlp": {
+    "hidden_layer_sizes": [
+      16,
+      8
+    ],
+    "alpha": 30.0,
+    "activation": "tanh"
+  }
+}

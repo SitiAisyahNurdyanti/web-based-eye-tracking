@@ -7,6 +7,8 @@ import type { TestRegionResult } from "@/lib/gaze/testResult";
 
 type TestRegionResultViewProps = {
   results: Record<GazeModelKind, TestRegionResult>;
+  // Hasil yang sama setelah One Euro filter (null = tidak dihitung).
+  filtered?: Record<GazeModelKind, TestRegionResult> | null;
   screenW: number;
   screenH: number;
   selected: GazeModelKind;
@@ -17,6 +19,7 @@ const fmt = (v: number, digits = 0) => (Number.isFinite(v) ? v.toFixed(digits) :
 
 export default function TestRegionResultView({
   results,
+  filtered = null,
   screenW,
   screenH,
   selected,
@@ -74,6 +77,37 @@ export default function TestRegionResultView({
           </tbody>
         </table>
       </div>
+
+      {filtered && (
+        <div className="mb-4 overflow-x-auto">
+          <p className="mb-1 text-xs text-gray-500">
+            Tanpa vs dengan One Euro filter (peredam goyangan, juga dipakai di demo region). Angka
+            utama tetap <strong>tanpa</strong> filter.
+          </p>
+          <table className="w-full text-xs">
+            <thead>
+              <tr className="border-b text-left text-gray-500">
+                <th className="py-1">Model</th>
+                <th className="text-right">Error tanpa</th>
+                <th className="text-right">Error dengan</th>
+                <th className="text-right">Presisi tanpa</th>
+                <th className="text-right">Presisi dengan</th>
+              </tr>
+            </thead>
+            <tbody>
+              {GAZE_MODEL_KINDS.map((kind) => (
+                <tr key={kind} className="border-b text-black last:border-0">
+                  <td className="py-1">{GAZE_MODELS[kind].label}</td>
+                  <td className="text-right">{fmt(results[kind].meanErrorDeg, 2)}°</td>
+                  <td className="text-right">{fmt(filtered[kind].meanErrorDeg, 2)}°</td>
+                  <td className="text-right">{fmt(results[kind].precisionRmsS2SDeg, 2)}°</td>
+                  <td className="text-right">{fmt(filtered[kind].precisionRmsS2SDeg, 2)}°</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
 
       <div className="mb-4 flex flex-wrap items-center gap-2 text-sm">
         <span className="text-gray-500">Tampilkan detail model:</span>

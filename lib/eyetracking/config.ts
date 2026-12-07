@@ -93,8 +93,35 @@ export const REQUIRE_FULLSCREEN = true;
 // hanya informasi.
 export const MIN_VALID_FIXATION_SAMPLES = 30;
 
-// Kalibrasi selalu pada pose netral
+// Kondisi pose default. Mode pose (lib/eyetracking/pose.ts) memberi nilai lain,
+// misalnya "pitch_down_10" = menunduk 10 derajat dari posisi netral.
 export const POSE_CONDITION = "netral";
+
+// MODE POSE (kalibrasi/test dengan kepala sengaja diputar)
+// Sudut diukur RELATIF terhadap posisi netral peserta (median pitch & yaw saat
+// kalibrasi netral terakhir dengan ID yang sama, di tab yang sama), karena
+// sudut mutlak bergantung pada letak kamera.
+// Tanda (dicek dari data pilot): pitch + = menunduk; yaw + = menoleh ke KIRI
+// peserta (lebar mata kiri di gambar mengecil saat yaw naik, 20/21 sesi).
+// Level (derajat), dasar pemilihan:
+// - 5: mencakup variasi alami pilot (perubahan pitch 90% sesi <= 3,6 derajat)
+// - 10: di atas maksimum pilot (8,3 derajat)
+// - 15: batas "eye-only range" (Stahl, 1999) dan rentang pose MPIIGaze
+// - 25: uji ketahanan (Columbia Gaze 0/±15/±30; Falch & Lohan 2024 yaw ±30, pitch ±25)
+export const POSE_MODE = {
+  levelsDeg: [5, 10, 15, 25] as const,
+  // Sumbu target harus di dalam level ± toleransi.
+  toleranceDeg: 2.5,
+  // Sumbu lain harus tetap dekat netral.
+  offAxisMaxDeg: 4,
+};
+
+export const POSE_DIRECTIONS = [
+  { id: "pitch_down", label: "Menunduk", axis: "pitch", sign: 1 },
+  { id: "pitch_up", label: "Mendongak", axis: "pitch", sign: -1 },
+  { id: "yaw_left", label: "Menoleh ke kiri", axis: "yaw", sign: 1 },
+  { id: "yaw_right", label: "Menoleh ke kanan", axis: "yaw", sign: -1 },
+] as const;
 
 // SETUP FISIK (untuk konversi error ke derajat sudut pandang)
 export const PHYSICAL_SETUP = {
@@ -201,8 +228,26 @@ export const HEAD_POSE = {
   liveUpdateMs: 250,
 };
 
+// CEK KEPALA DIAM SEBELUM MULAI (kalibrasi & test grid)
+// Tombol mulai baru aktif setelah pitch & yaw kepala tidak bergeser lebih dari
+// maxDeviationDeg selama holdMs. Hanya syarat mulai; data & CSV tidak berubah.
+// Batas dipilih dari rekaman: derau pitch/yaw saat kepala diam ~0,2-0,35
+// derajat (SD), jadi 1 derajat ~3-4x derau. Simulasi pada 24 rekaman kalibrasi
+// (pilot + Des 2026): semua sesi mencapai 2 detik diam dalam <= 10,5 detik.
+export const HEAD_STILL = {
+  enabled: true,
+  holdMs: 2000,
+  maxDeviationDeg: 1,
+  // Wajah hilang lebih lama dari ini (bukan kedip) -> hitungan diulang.
+  maxGapMs: 500,
+};
+
 // DRIFT CORRECTION 1 TITIK (hanya test grid, tepat sebelum 12 titik)
-// Titik tampil selama POINT_DURATION_MS; TRANSITION_MS pertama tidak dipakai.
+// Titik tampil selama durationMs. Offset hanya dihitung dari frame dengan
+// t_in_point >= settleMs (+ aturan A), karena di awal titik mata belum tenang.
+// Uji 1 Des 2026 (sesi 1c402): memakai frame >= 500 ms memberi offset SVR
+// 3,30 derajat dan koreksinya menaikkan error test 1,83 -> 2,35. Frame >= 1500 ms
+// memberi offset 2,96 derajat (tidak dikoreksi). Masih 1 sesi, perlu data baru.
 // Batas masih perlu diuji dengan data baru:
 // - minOffsetDeg 3: simulasi pilot (notebook bagian 11.3). Koreksi merugikan
 //   saat offset kecil (< 2,5) dan membantu saat offset >= 3.
@@ -214,6 +259,9 @@ export const DRIFT = {
   enabled: true,
   // Tengah layar; tidak termasuk 12 titik test. id 0 = bukan titik test.
   point: { id: 0, x: 50, y: 50 } as CalibrationPoint,
+  durationMs: 3000,
+  // Hanya 1,5 detik terakhir yang dipakai (~45 frame pada 30 FPS).
+  settleMs: 1500,
   minOffsetDeg: 3,
   maxOffsetDeg: 5,
   minFrames: 30,
@@ -249,6 +297,18 @@ export const GAZE_MODEL_KINDS: GazeModelKind[] = ["ridge", "svr", "mlp"];
 
 // Model yang dipilih pertama kali (ukuran region 4x2 dipilih dengan Ridge).
 export const DEFAULT_GAZE_MODEL: GazeModelKind = "ridge";
+
+// ONE EURO FILTER pada titik tebakan (lib/gaze/oneEuro.ts)
+// Setelan (1 Hz; beta 1) dipilih dari 2 setelan yang diuji offline: pada pilot
+// presisi terbaik (0,31 derajat) dengan akurasi sama. Hasil test grid dicatat
+// tanpa DAN dengan filter; demo region memakai filter untuk titik tebakan.
+export const GAZE_FILTER = {
+  enabled: true,
+  minCutoffHz: 1,
+  beta: 1,
+  dCutoffHz: 1,
+  resetGapMs: 200,
+};
 
 // REGION: layar dibagi kolom x baris. 4x2 dipilih dari data pilot
 // (gaze-model/pilot_study_analysis.ipynb bagian 12): grid dengan kotak

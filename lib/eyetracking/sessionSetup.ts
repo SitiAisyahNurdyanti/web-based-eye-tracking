@@ -20,6 +20,8 @@ export type SavedSessionSetup = {
   screenWidthCm: number;
   viewingDistanceConditionCm: number;
   viewingDistanceCm: number;
+  // Kondisi pose kalibrasi (tidak ada di data lama = "netral").
+  poseCondition?: string;
 };
 
 export function saveSessionSetup(sessionId: string, setup: SavedSessionSetup): boolean {

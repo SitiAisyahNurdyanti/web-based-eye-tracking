@@ -5,6 +5,7 @@ import { appliedOffset, type DriftCheck } from "@/lib/gaze/drift";
 import type { TestRegionResult } from "@/lib/gaze/testResult";
 
 import { EYE_INDICES, IRIS_INDICES, POSE_CONDITION, viewingDistanceRangeOf } from "./config";
+import type { HeadPoseSummary } from "./headPose";
 import { cameraFpsOf } from "./summary";
 import type { LogRow, SessionInfo } from "./types";
 
@@ -58,6 +59,22 @@ function sessionSetupValues(session: SessionInfo): Cell[] {
     range ? range.min : undefined, // rentang (min, max]: mis. 45 -> (40, 50] = 41–50 cm
     range ? range.max : undefined,
   ];
+}
+
+// Kolom mode pose (raw & evaluasi). Target = selisih dari netral yang diminta;
+// ref = posisi netral peserta (dari kalibrasi netral). Pose aktual dihitung
+// dari matrix_0..15 (raw) atau kolom head_* (evaluasi).
+const POSE_HEADERS = [
+  "pose_target_pitch_deg",
+  "pose_target_yaw_deg",
+  "pose_ref_pitch_deg",
+  "pose_ref_yaw_deg",
+  "pose_ref_session_id",
+];
+
+function poseValues(session: SessionInfo): Cell[] {
+  const p = session.pose;
+  return [p?.targetPitchDeg, p?.targetYawDeg, p?.refPitchDeg, p?.refYawDeg, p?.refSessionId];
 }
 
 // Skema kolom tetap untuk raw log kalibrasi.
@@ -122,10 +139,13 @@ export function buildCalibrationCsv(rows: LogRow[], session: SessionInfo): strin
     "camera_frame_count",
     // Per sesi (sama untuk semua baris):
     "measured_delivered_frame_rate_fps", // FPS kamera (frame yang dikirim kamera)
-    "measured_processed_frame_rate_fps" // FPS olahan (frame yang diproses MediaPipe)
+    "measured_processed_frame_rate_fps", // FPS olahan (frame yang diproses MediaPipe)
+    // Tambahan 3 Des 2026: mode pose (sudut relatif terhadap posisi netral).
+    ...POSE_HEADERS
   );
 
   const setup = sessionSetupValues(session);
+  const pose = poseValues(session);
   const durationMs = rows.length > 1 ? rows[rows.length - 1].frame.timestamp - rows[0].frame.timestamp : 0;
   const processedFps = durationMs > 0 ? ((rows.length - 1) * 1000) / durationMs : NaN;
   const cameraFps = cameraFpsOf(rows);
@@ -135,7 +155,7 @@ export function buildCalibrationCsv(rows: LogRow[], session: SessionInfo): strin
     const values: Cell[] = [
       session.participantId,
       session.sessionId,
-      POSE_CONDITION,
+      session.pose?.condition ?? POSE_CONDITION,
       session.layoutId,
       session.pairedSessionId,
       f.frameIndex,
@@ -177,7 +197,7 @@ export function buildCalibrationCsv(rows: LogRow[], session: SessionInfo): strin
     for (const lm of f.eyeLandmarks) values.push(lm.x, lm.y, lm.z);
     for (const lm of f.irisLandmarks) values.push(lm.x, lm.y, lm.z);
     values.push(...f.facialTransformationMatrix);
-    values.push(...setup, f.cameraFrameCount, cameraFps, processedFps);
+    values.push(...setup, f.cameraFrameCount, cameraFps, processedFps, ...pose);
 
     return values.map(fmt).join(",");
   });
@@ -190,11 +210,34 @@ export function buildCalibrationCsv(rows: LogRow[], session: SessionInfo): strin
 // dengan data Tobii. Format "record_type" dibaca dashboard Streamlit.
 // Kolom lama selalu berisi tebakan ASLI. Hasil drift correction ada di kolom
 // tambahan di akhir (drift_* dan corrected_*), kosong jika tidak tersedia.
+const HEAD_POSE_HEADERS = [
+  "head_n_cal_frames",
+  "head_n_test_frames",
+  "head_cal_pitch_deg",
+  "head_cal_yaw_deg",
+  "head_cal_roll_deg",
+  "head_test_pitch_deg",
+  "head_test_yaw_deg",
+  "head_test_roll_deg",
+  "head_change_pitch_deg",
+  "head_change_yaw_deg",
+  "head_change_roll_deg",
+  "head_cal_pitch_sd_deg",
+  "head_cal_yaw_sd_deg",
+  "head_cal_roll_sd_deg",
+  "head_test_pitch_sd_deg",
+  "head_test_yaw_sd_deg",
+  "head_test_roll_sd_deg",
+];
+
 export function buildTestEvaluationCsv(
   result: TestRegionResult,
   session: SessionInfo,
   modelKind: GazeModelKind,
-  drift: { check: DriftCheck; corrected: TestRegionResult } | null = null
+  drift: { check: DriftCheck; corrected: TestRegionResult } | null = null,
+  headPose: { cal: HeadPoseSummary | null; test: HeadPoseSummary } | null = null,
+  // Hasil yang sama setelah One Euro filter (tanpa drift correction).
+  filtered: TestRegionResult | null = null
 ): string {
   const headers = [
     "record_type",
@@ -239,6 +282,53 @@ export function buildTestEvaluationCsv(
     "corrected_gaze_y",
     "corrected_frame_hit",
     "corrected_frame_error_deg",
+    // Tambahan 2 Des 2026: pose kepala (frame aturan A, nilai sama di semua baris).
+    // Median & SD dalam derajat; change = test - kalibrasi.
+    ...HEAD_POSE_HEADERS,
+    // Tambahan 3 Des 2026: presisi + One Euro filter (tanpa drift correction).
+    "precision_rms_s2s_deg",
+    "filtered_point_hit_pct",
+    "filtered_frame_hit_pct",
+    "filtered_mean_error_deg",
+    "filtered_precision_rms_s2s_deg",
+    "filtered_gaze_x",
+    "filtered_gaze_y",
+    "filtered_frame_hit",
+    "filtered_frame_error_deg",
+    // Tambahan 3 Des 2026: mode pose (sama di semua baris).
+    "pose_condition",
+    ...POSE_HEADERS,
+  ];
+  const poseCols: Cell[] = [session.pose?.condition ?? POSE_CONDITION, ...poseValues(session)];
+  const filteredCommon: Cell[] = [
+    result.precisionRmsS2SDeg,
+    filtered?.pointHitPct,
+    filtered?.frameHitPct,
+    filtered?.meanErrorDeg,
+    filtered?.precisionRmsS2SDeg,
+  ];
+  const cal = headPose?.cal;
+  const test = headPose?.test;
+  const diff = (a?: number, b?: number) =>
+    typeof a === "number" && typeof b === "number" ? a - b : undefined;
+  const headCols: Cell[] = [
+    cal?.n,
+    test?.n,
+    cal?.pitch,
+    cal?.yaw,
+    cal?.roll,
+    test?.pitch,
+    test?.yaw,
+    test?.roll,
+    diff(test?.pitch, cal?.pitch),
+    diff(test?.yaw, cal?.yaw),
+    diff(test?.roll, cal?.roll),
+    cal?.pitchSd,
+    cal?.yawSd,
+    cal?.rollSd,
+    test?.pitchSd,
+    test?.yawSd,
+    test?.rollSd,
   ];
   const common: Cell[] = [
     session.participantId,
@@ -280,6 +370,10 @@ export function buildTestEvaluationCsv(
     ...Array<Cell>(nFrameCols).fill(""),
     ...driftCommon,
     ...Array<Cell>(nCorrectedFrameCols).fill(""),
+    ...headCols,
+    ...filteredCommon,
+    ...Array<Cell>(4).fill(""),
+    ...poseCols,
   ];
   // Hasil asli dan terkoreksi dihitung dari baris yang sama, jadi urutannya sama.
   const frameRows = result.framePredictions.map((p, i): Cell[] => [
@@ -301,6 +395,13 @@ export function buildTestEvaluationCsv(
     corrected?.framePredictions[i]?.predictedY,
     corrected?.framePredictions[i]?.hit,
     corrected?.framePredictions[i]?.errorDeg,
+    ...headCols,
+    ...filteredCommon,
+    filtered?.framePredictions[i]?.predictedX,
+    filtered?.framePredictions[i]?.predictedY,
+    filtered?.framePredictions[i]?.hit,
+    filtered?.framePredictions[i]?.errorDeg,
+    ...poseCols,
   ]);
   return [headers, summaryRow, ...frameRows].map((r) => r.map(fmt).join(",")).join("\n");
 }

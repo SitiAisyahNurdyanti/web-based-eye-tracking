@@ -110,13 +110,76 @@ dan memiliki kolom `calibration_layout`.
   konversi error ke derajat sudut pandang:
   `deg = 2 * atan((err_px * screen_width_cm / screen_w) / (2 * viewing_distance_cm))`.
 
+## Cek kepala diam sebelum mulai
+
+Di layar setup kalibrasi dan test grid, tombol **Mulai** baru aktif setelah kepala
+diam selama 2 detik. "Diam" artinya pitch (menunduk/mendongak) dan yaw (menoleh)
+tidak bergeser lebih dari 1 derajat dari median sampel sebelumnya. Kalau bergeser,
+hitungan diulang dari nol. Kedip tidak mengulang hitungan, tetapi wajah hilang lebih
+dari 0,5 detik mengulang hitungan. Pengaturannya ada di `HEAD_STILL`
+(`lib/eyetracking/config.ts`), kodenya `HeadStillMonitor` di
+`lib/eyetracking/headPose.ts`.
+
+Ini hanya syarat sebelum mulai. Data, model, dan isi CSV tidak berubah, dan selama
+titik tampil tidak ada peringatan.
+
+### Kolom pose kepala di CSV evaluasi
+
+`test-evaluation_*.csv` punya 17 kolom `head_*` di akhir (nilainya sama di semua
+baris), dihitung dari frame aturan A, dengan rumus yang sama dengan
+`head_pose_degrees()` di `gaze_pipeline.py`:
+
+- `head_n_cal_frames`, `head_n_test_frames`: jumlah frame yang dipakai.
+- `head_cal_*_deg`, `head_test_*_deg`: median pitch/yaw/roll saat kalibrasi dan test.
+- `head_change_*_deg`: test - kalibrasi (pitch + = lebih menunduk).
+- `head_cal_*_sd_deg`, `head_test_*_sd_deg`: SD (seberapa goyang kepala selama sesi).
+
+Kolom kalibrasi kosong jika test grid tidak dibuka di tab yang sama dengan
+kalibrasinya. Matriks lengkap per frame tetap ada di CSV mentah (`matrix_0..15`).
+
+## Mode pose (kalibrasi/test dengan kepala diputar)
+
+Di layar setup ada pilihan **Kondisi pose kepala**: Netral, atau arah (menunduk,
+mendongak, menoleh kiri, menoleh kanan) × level (5, 10, 15, 25 derajat). Pengaturan
+ada di `POSE_MODE` dan `POSE_DIRECTIONS` (`config.ts`), kodenya `lib/eyetracking/pose.ts`.
+
+1. Jalankan **kalibrasi Netral dulu** untuk peserta itu. Median pitch & yaw-nya jadi
+   posisi acuan (disimpan per ID partisipan di tab yang sama).
+2. Pilih arah + level. Diagram menunjukkan posisi kepala sekarang dan kotak target.
+   Tombol Mulai aktif jika sumbu target di dalam level ± 2,5 derajat, sumbu lain
+   maksimal 4 derajat dari netral, dan kepala diam 2 detik.
+3. Setelah sesi, ringkasan menampilkan pose aktual (median) dibanding target.
+
+Tanda: pitch + = menunduk, yaw + = menoleh ke kiri peserta (dicek dari data pilot).
+CSV mentah dan evaluasi: `pose_condition` (mis. `pitch_down_10`) +
+`pose_target_pitch_deg`, `pose_target_yaw_deg`, `pose_ref_pitch_deg`, `pose_ref_yaw_deg`,
+`pose_ref_session_id`. Test grid memakai model dari **satu** kalibrasi pasangannya.
+Model gabungan (netral + pose) dilatih di notebook. Cek pitch test vs kalibrasi hanya
+ditampilkan jika pose keduanya sama.
+
+## One Euro filter (peredam goyangan tebakan)
+
+`GAZE_FILTER` di `config.ts` (1 Hz, beta 1), kodenya `lib/gaze/oneEuro.ts`. Filter berjalan
+kausal pada semua frame `face_valid` sesuai urutan waktu, lalu yang dinilai tetap frame
+aturan A. Hasil test grid dihitung **tanpa dan dengan** filter dari rekaman yang sama.
+Angka utama tetap tanpa filter. Demo region memakai filter untuk titik tebakan.
+
+Kolom tambahan di akhir `test-evaluation_*.csv` (tanpa drift correction):
+`precision_rms_s2s_deg`, `filtered_point_hit_pct`, `filtered_frame_hit_pct`,
+`filtered_mean_error_deg`, `filtered_precision_rms_s2s_deg` (sama di semua baris), serta
+`filtered_gaze_x`, `filtered_gaze_y`, `filtered_frame_hit`, `filtered_frame_error_deg`
+(per frame).
+
 ## Drift correction (1 titik tengah)
 
-Di `/test-grid`, satu titik di tengah layar (50%, 50%) tampil 2 detik **tepat sebelum**
+Di `/test-grid`, satu titik di tengah layar (50%, 50%) tampil 3 detik **tepat sebelum**
 12 titik test. Pengaturannya ada di `DRIFT` (`lib/eyetracking/config.ts`), kodenya di
 `lib/gaze/drift.ts`.
 
-1. Frame yang dipakai: fase `fixation` + `face_valid` (aturan A), minimal 30 frame.
+1. Frame yang dipakai: fase `fixation` + `face_valid` (aturan A) **dan**
+   `t_in_point_ms >= 1500` (1,5 detik terakhir, saat mata sudah tenang), minimal 30 frame.
+   Alasannya: pada sesi uji 1 Des 2026, frame awal titik membuat offset terlalu besar
+   dan koreksinya memperburuk error test. Di notebook, pakai filter yang sama.
 2. Untuk setiap model: `offset = median(tebakan) - posisi titik`.
 3. Offset < 3 derajat: hanya dicatat. Offset 3-5 derajat: `tebakan - offset`.
    Offset > 5 derajat: tidak dikoreksi, dan sesinya ditandai perlu kalibrasi ulang.

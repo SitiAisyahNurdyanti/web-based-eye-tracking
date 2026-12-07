@@ -50,9 +50,10 @@ export function computeDriftCheck(
   setup: PhysicalSetup,
   attempt: number
 ): DriftCheck {
-  // Aturan A, sama dengan data latih: fase fixation + face_valid.
+  // Aturan A (fase fixation + face_valid), dan hanya bagian akhir titik
+  // (t_in_point >= settleMs), saat mata sudah tenang.
   const features = rows
-    .filter(isTrainingRow)
+    .filter((r) => isTrainingRow(r) && r.tInPoint >= DRIFT.settleMs)
     .map((r) => frameFeatures(r.frame))
     .filter((f): f is number[] => f !== null);
   const nFrames = features.length;

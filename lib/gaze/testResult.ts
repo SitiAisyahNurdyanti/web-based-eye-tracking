@@ -5,6 +5,7 @@ import type { LogRow, SessionInfo } from "@/lib/eyetracking/types";
 
 import { frameFeatures } from "./features";
 import { predictGaze, type GazeModel } from "./models";
+import { OneEuroFilter2D, type OneEuroParams } from "./oneEuro";
 import {
   angularErrorDeg,
   hitCentered,
@@ -49,6 +50,8 @@ export type TestRegionResult = {
   pointHitPct: number;
   frameHitPct: number;
   meanErrorDeg: number;
+  // Presisi RMS sample-to-sample (derajat), rata-rata per titik.
+  precisionRmsS2SDeg: number;
   nFrames: number;
   nTrain: number;
 };
@@ -67,21 +70,27 @@ export function computeTestRegionResult(
   grid: RegionGrid,
   setup: PhysicalSetup,
   // Drift correction: offset dikurangkan dari setiap tebakan ([0, 0] = tebakan asli).
-  offset: [number, number] = [0, 0]
+  offset: [number, number] = [0, 0],
+  // One Euro filter pada tebakan (null = tanpa filter). Filter berjalan kausal
+  // pada SEMUA frame face_valid sesuai urutan waktu (seperti real-time), lalu
+  // yang dinilai tetap frame aturan A.
+  filter: OneEuroParams | null = null
 ): TestRegionResult {
   // Frame yang dinilai: fase fixation + face_valid (sama dengan data latih).
   const byPoint = new Map<number, { target: [number, number]; preds: [number, number][] }>();
   const framePredictions: FrameGazePrediction[] = [];
+  const euro = filter ? new OneEuroFilter2D(filter) : null;
   for (const row of rows) {
     const entry = byPoint.get(row.point.pointId) ?? {
       target: [row.point.x, row.point.y] as [number, number],
       preds: [],
     };
     byPoint.set(row.point.pointId, entry);
-    if (!isTrainingRow(row)) continue;
-    const f = frameFeatures(row.frame);
+    const f = row.frame.faceValid ? frameFeatures(row.frame) : null;
     if (!f) continue;
-    const raw = predictGaze(model, f);
+    let raw = predictGaze(model, f);
+    if (euro) raw = euro.filter(row.frame.timestamp, raw[0], raw[1]);
+    if (!isTrainingRow(row)) continue;
     const p: [number, number] = [raw[0] - offset[0], raw[1] - offset[1]];
     entry.preds.push(p);
     framePredictions.push({
@@ -124,6 +133,16 @@ export function computeTestRegionResult(
       };
     });
 
+  // Presisi: RMS jarak sudut antar-frame berurutan di setiap titik, dirata-rata
+  // antar titik (sama dengan point_quality() di notebook pilot).
+  const s2s: number[] = [];
+  for (const { preds } of byPoint.values()) {
+    if (preds.length < 2) continue;
+    let sq = 0;
+    for (let i = 1; i < preds.length; i++) sq += angularErrorDeg(preds[i - 1], preds[i], setup) ** 2;
+    s2s.push(Math.sqrt(sq / (preds.length - 1)));
+  }
+
   const judged = points.filter((p) => p.hit !== null);
   return {
     grid,
@@ -132,6 +151,7 @@ export function computeTestRegionResult(
     pointHitPct: judged.length ? (100 * judged.filter((p) => p.hit).length) / judged.length : NaN,
     frameHitPct: nFrames ? (100 * frameHits) / nFrames : NaN,
     meanErrorDeg: nFrames ? errSum / nFrames : NaN,
+    precisionRmsS2SDeg: s2s.length ? s2s.reduce((a, b) => a + b, 0) / s2s.length : NaN,
     nFrames,
     nTrain: model.nTrain,
   };

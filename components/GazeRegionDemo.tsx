@@ -11,6 +11,7 @@ import WebcamFaceLandmarker from "@/components/WebcamFaceLandmarker";
 import { exitFullscreen } from "@/hooks/useFullscreenGuard";
 import {
   DEFAULT_GAZE_MODEL,
+  GAZE_FILTER,
   GAZE_MODEL_KINDS,
   GAZE_MODELS,
   GAZE_REGION,
@@ -22,6 +23,7 @@ import {
 } from "@/lib/eyetracking/config";
 import { parseSessionSetup, readSessionSetupRaw } from "@/lib/eyetracking/sessionSetup";
 import { frameFeatures } from "@/lib/gaze/features";
+import { OneEuroFilter2D } from "@/lib/gaze/oneEuro";
 import { GazeSmoother, regionOf, sameRegion, type Region } from "@/lib/gaze/region";
 import { predictGaze } from "@/lib/gaze/models";
 import { parseTrainingSet, readTrainingRaw, trainGazeModel } from "@/lib/gaze/training";
@@ -65,6 +67,8 @@ export default function GazeRegionDemo({
   const lastValidRef = useRef(0);
   const dotRef = useRef<HTMLDivElement>(null);
   const [smoother] = useState(() => new GazeSmoother(GAZE_REGION.smoothingMs, GAZE_REGION.minSamples));
+  // Titik tebakan memakai One Euro filter; region tetap median 500 ms agar tidak berkedip.
+  const [euro] = useState(() => new OneEuroFilter2D(GAZE_FILTER));
 
   const stop = useCallback(() => {
     runningRef.current = false;
@@ -107,6 +111,7 @@ export default function GazeRegionDemo({
       if (!features) {
         if (frame.timestamp - lastValidRef.current > GAZE_REGION.lostAfterMs) {
           smoother.reset();
+          euro.reset();
           setActive(null);
           if (dotRef.current) dotRef.current.style.opacity = "0";
         }
@@ -114,19 +119,20 @@ export default function GazeRegionDemo({
       }
       lastValidRef.current = frame.timestamp;
 
-      const [x, y] = predictGaze(model, features);
+      const [rx, ry] = predictGaze(model, features);
+      const [x, y] = GAZE_FILTER.enabled ? euro.filter(frame.timestamp, rx, ry) : [rx, ry];
       const smoothed = smoother.push(frame.timestamp, x, y);
       if (!smoothed) return;
 
       setActive(regionOf(smoothed[0], smoothed[1], GAZE_REGION));
       // Titik tebakan digerakkan langsung lewat DOM (tanpa render ulang tiap frame).
       if (dotRef.current) {
-        dotRef.current.style.left = `${clamp01(smoothed[0]) * 100}%`;
-        dotRef.current.style.top = `${clamp01(smoothed[1]) * 100}%`;
+        dotRef.current.style.left = `${clamp01(x) * 100}%`;
+        dotRef.current.style.top = `${clamp01(y) * 100}%`;
         dotRef.current.style.opacity = "1";
       }
     },
-    [model, smoother]
+    [euro, model, smoother]
   );
 
   const start = async () => {

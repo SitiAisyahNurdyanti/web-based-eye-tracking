@@ -1,5 +1,7 @@
 // File Berisikan Semua Tipe Data
 
+import type { PoseSetting } from "./pose";
+
 // FRAME (Hasil WebcamFaceLandmarker)
 export type LandmarkPoint = {
   index: number;
@@ -135,6 +137,8 @@ export type SessionInfo = {
   viewingDistanceConditionCm: number; // kondisi jarak: 45/55/65
   viewingDistanceCm: number; // jarak aktual mata ke layar (dipakai untuk derajat)
   camera: CameraSessionInfo;
+  // Pose kepala yang diminta (netral, atau mode pose relatif terhadap netral).
+  pose: PoseSetting;
 };
 
 // Hasil detektor fixation (I-DT) untuk satu frame

@@ -45,7 +45,8 @@ export default function DriftResultView({
     <section className="mb-6 rounded-lg border border-gray-200 p-4 text-sm">
       <h2 className="mb-1 text-lg font-semibold text-black">Drift correction (1 titik tengah)</h2>
       <p className="mb-3 text-xs text-gray-500">
-        Percobaan yang dipakai: ke-{check.attempt}, {check.nFrames} frame valid (minimal{" "}
+        Percobaan yang dipakai: ke-{check.attempt}, {check.nFrames} frame valid dari{" "}
+        {(DRIFT.durationMs - DRIFT.settleMs) / 1000} detik terakhir titik (minimal{" "}
         {DRIFT.minFrames}). Offset {DRIFT.minOffsetDeg}–{DRIFT.maxOffsetDeg}° dikoreksi; di luar
         rentang itu hanya dicatat. Tebakan asli tidak diubah.
       </p>

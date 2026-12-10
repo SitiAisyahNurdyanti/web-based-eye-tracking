@@ -93,8 +93,9 @@ export const REQUIRE_FULLSCREEN = true;
 // hanya informasi.
 export const MIN_VALID_FIXATION_SAMPLES = 30;
 
-// Kondisi pose default. Mode pose (lib/eyetracking/pose.ts) memberi nilai lain,
-// misalnya "pitch_down_10" = menunduk 10 derajat dari posisi netral.
+// Kondisi pose default. Mode pose (lib/eyetracking/pose.ts) memberi nilai lain:
+// nama arah, mis. "pitch_down" = menunduk 5–20 derajat dari posisi netral.
+// (Data sebelum 10 Des 2026 memakai level, mis. "pitch_down_10".)
 export const POSE_CONDITION = "netral";
 
 // MODE POSE (kalibrasi/test dengan kepala sengaja diputar)
@@ -103,17 +104,19 @@ export const POSE_CONDITION = "netral";
 // sudut mutlak bergantung pada letak kamera.
 // Tanda (dicek dari data pilot): pitch + = menunduk; yaw + = menoleh ke KIRI
 // peserta (lebar mata kiri di gambar mengecil saat yaw naik, 20/21 sesi).
-// Level (derajat), dasar pemilihan:
-// - 5: mencakup variasi alami pilot (perubahan pitch 90% sesi <= 3,6 derajat)
-// - 10: di atas maksimum pilot (8,3 derajat)
-// - 15: batas "eye-only range" (Stahl, 1999) dan rentang pose MPIIGaze
-// - 25: uji ketahanan (Columbia Gaze 0/±15/±30; Falch & Lohan 2024 yaw ±30, pitch ±25)
+// Keputusan dosbing 10 Des 2026: tanpa level; satu rentang 5–20 derajat per
+// arah, sudut aktual dicatat per frame (kolom pose_axis_deg) untuk analisis.
+// - 5: di atas variasi alami pilot (perubahan pitch 90% sesi <= 3,6 derajat)
+// - 20: sedikit di atas "eye-only range" (Stahl, 1999) dan rentang pose MPIIGaze
+// suggestedDeg = tengah rentang, ditampilkan sebagai anjuran agar sudut
+// peserta tidak menumpuk di dekat batas bawah.
 export const POSE_MODE = {
-  levelsDeg: [5, 10, 15, 25] as const,
-  // Sumbu target harus di dalam level ± toleransi.
-  toleranceDeg: 2.5,
+  rangeDeg: { min: 5, max: 20 },
+  suggestedDeg: 12.5,
   // Sumbu lain harus tetap dekat netral.
   offAxisMaxDeg: 4,
+  // Selama sesi: peringatan jika kepala di luar rentang lebih lama dari ini.
+  warnAfterMs: 500,
 };
 
 export const POSE_DIRECTIONS = [
@@ -130,36 +133,26 @@ export const PHYSICAL_SETUP = {
   // 35 cm = laptop penelitian ASUS Vivobook 16 (V3607VU), 16" 16:9, 1920x1080.
   // Diukur dengan meteran: area layar menyala 35 x 20 cm.
   defaultScreenWidthCm: 35 as number | null,
-  // Protokol jarak (diputuskan 29 November 2026, dipakai bersama rekan):
-  // 3 kondisi dengan interval 10 cm. Jarak aktual diukur dengan meteran dan
-  // harus masuk rentang kondisinya:
-  //   45 cm -> 41–50 cm,  55 cm -> 51–60 cm,  65 cm -> 61–70 cm
-  // (secara angka: lebih dari kondisi-5 sampai dengan kondisi+5).
-  // Kondisi 45 cm sedikit di bawah batas jarak kerja Tobii Pro Spark (45-95 cm).
-  viewingDistanceConditionsCm: [45, 55, 65] as const,
-  viewingDistanceHalfRangeCm: 5,
-  defaultViewingDistanceConditionCm: 55,
+  // Protokol jarak (keputusan dosbing 10 Des 2026): SATU rentang 45–60 cm,
+  // peserta duduk senyamannya di dalam rentang, peneliti memastikan kepala di
+  // tengah. Jarak aktual tetap diukur dengan meteran dan dicatat (dipakai untuk
+  // derajat). Data sebelumnya memakai 3 kondisi 45/55/65 cm.
+  viewingDistanceRangeCm: { min: 45, max: 60 },
   // Rentang wajar untuk validasi input (di luar ini input ditolak).
   screenWidthCm: { min: 15, max: 100 },
   viewingDistanceCm: { min: 30, max: 120 },
 };
 
-// Rentang jarak aktual untuk satu kondisi: (min, max], mis. 45 -> (40, 50].
-export function viewingDistanceRangeOf(conditionCm: number): { min: number; max: number } | null {
-  if (!(PHYSICAL_SETUP.viewingDistanceConditionsCm as readonly number[]).includes(conditionCm)) return null;
-  const h = PHYSICAL_SETUP.viewingDistanceHalfRangeCm;
-  return { min: conditionCm - h, max: conditionCm + h };
-}
+// Nama kondisi jarak di CSV (kolom viewing_distance_condition_cm), mis. "45-60".
+export const VIEWING_DISTANCE_CONDITION = `${PHYSICAL_SETUP.viewingDistanceRangeCm.min}-${PHYSICAL_SETUP.viewingDistanceRangeCm.max}`;
 
-// Teks rentang untuk tampilan, mis. "41–50".
-export function viewingDistanceRangeLabel(conditionCm: number): string {
-  const r = viewingDistanceRangeOf(conditionCm);
-  return r ? `${r.min + 1}–${r.max}` : "-";
-}
+// Teks rentang untuk tampilan, mis. "45–60".
+export const VIEWING_DISTANCE_LABEL = `${PHYSICAL_SETUP.viewingDistanceRangeCm.min}–${PHYSICAL_SETUP.viewingDistanceRangeCm.max}`;
 
-export function isViewingDistanceInCondition(conditionCm: number, actualCm: number): boolean {
-  const r = viewingDistanceRangeOf(conditionCm);
-  return !!r && Number.isFinite(actualCm) && actualCm > r.min && actualCm <= r.max;
+// Rentang tertutup: 45 dan 60 cm termasuk.
+export function isViewingDistanceInRange(actualCm: number): boolean {
+  const r = PHYSICAL_SETUP.viewingDistanceRangeCm;
+  return Number.isFinite(actualCm) && actualCm >= r.min && actualCm <= r.max;
 }
 
 // KAMERA & AKUISISI (dipilih di halaman setup, dicatat di CSV)

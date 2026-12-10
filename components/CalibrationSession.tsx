@@ -5,6 +5,7 @@
 // /test-grid (TEST12, data uji). Perbedaannya hanya pada layout titik
 // yang dikirim lewat props.
 
+import Link from "next/link";
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 
 import WebcamFaceLandmarker from "@/components/WebcamFaceLandmarker";
@@ -15,9 +16,11 @@ import TestRegionResultView from "@/components/TestRegionResultView";
 import DriftResultView from "@/components/DriftResultView";
 
 import { usePointSequence } from "@/hooks/usePointSequence";
+import { useFaceValidLog } from "@/hooks/useFaceValidLog";
 import { exitFullscreen, useFullscreenGuard } from "@/hooks/useFullscreenGuard";
 
 import {
+  MIN_VALID_FIXATION_SAMPLES,
   DEFAULT_CAPTURE,
   DEFAULT_GAZE_MODEL,
   DRIFT,
@@ -38,9 +41,9 @@ import {
   REQUIRE_FULLSCREEN,
   TRANSITION_MS,
   VIDEO_RESOLUTIONS,
-  isViewingDistanceInCondition,
-  viewingDistanceRangeLabel,
-  viewingDistanceRangeOf,
+  VIEWING_DISTANCE_CONDITION,
+  VIEWING_DISTANCE_LABEL,
+  isViewingDistanceInRange,
   type GazeModelKind,
   type VideoFrameRate,
   type VideoResolutionId,
@@ -67,11 +70,15 @@ import {
 } from "@/lib/eyetracking/headPose";
 import {
   checkPose,
+  framePose,
   parseNeutralPose,
+  poseSessionSummary,
   poseSetting,
+  PoseRangeMonitor,
   readNeutralPoseRaw,
   saveNeutralPose,
   type PoseCheck,
+  type PoseSessionSummary,
   type PoseSetting,
 } from "@/lib/eyetracking/pose";
 import {
@@ -85,6 +92,7 @@ import {
 import { FixationDetector } from "@/lib/eyetracking/fixation";
 import { computeSummary } from "@/lib/eyetracking/summary";
 import { formatSessionTime, shuffle } from "@/lib/eyetracking/utils";
+import { liveLog } from "@/lib/liveLog";
 import {
   appliedOffset,
   computeDriftCheck,
@@ -144,9 +152,6 @@ export default function CalibrationSession({ layout, prefill }: CalibrationSessi
   const [screenWidthCm, setScreenWidthCm] = useState(
     prefill?.screenWidthCm ?? PHYSICAL_SETUP.defaultScreenWidthCm?.toString() ?? ""
   );
-  const [distanceConditionSel, setDistanceConditionSel] = useState(
-    prefill?.viewingDistanceConditionCm ?? String(PHYSICAL_SETUP.defaultViewingDistanceConditionCm)
-  );
   const [viewingDistanceSel, setViewingDistanceSel] = useState(prefill?.viewingDistanceCm ?? "");
 
   // Kamera yang diuji (pilihan pengguna) + yang benar-benar didapat dari kamera.
@@ -193,9 +198,8 @@ export default function CalibrationSession({ layout, prefill }: CalibrationSessi
   const lastHeadStillUpdateRef = useRef(0);
   const headReady = !HEAD_STILL.enabled || headStill.stable;
 
-  // Mode pose: arah & level relatif terhadap posisi netral peserta.
+  // Mode pose: arah (rentang 5–20°) relatif terhadap posisi netral peserta.
   const [poseDirSel, setPoseDirSel] = useState<string>(POSE_CONDITION);
-  const [poseLevelSel, setPoseLevelSel] = useState<number>(POSE_MODE.levelsDeg[1]);
   const pidClean = participantId.trim().replace(/[^A-Za-z0-9_-]/g, "");
   const neutralRaw = useSyncExternalStore(
     noSubscribe,
@@ -203,10 +207,7 @@ export default function CalibrationSession({ layout, prefill }: CalibrationSessi
     () => null
   );
   const neutralPose = useMemo(() => parseNeutralPose(neutralRaw), [neutralRaw]);
-  const poseSel = useMemo(
-    () => poseSetting(poseDirSel, poseLevelSel, neutralPose),
-    [poseDirSel, poseLevelSel, neutralPose]
-  );
+  const poseSel = useMemo(() => poseSetting(poseDirSel, neutralPose), [poseDirSel, neutralPose]);
   const isPoseMode = poseSel.condition !== POSE_CONDITION;
   const [livePose, setLivePose] = useState<{ pitch: number; yaw: number } | null>(null);
   const [livePitchMon] = useState(
@@ -218,7 +219,11 @@ export default function CalibrationSession({ layout, prefill }: CalibrationSessi
   const poseCheck =
     isPoseMode && neutralPose && livePose ? checkPose(poseSel, livePose.pitch, livePose.yaw) : null;
   const poseReady = !isPoseMode || (!!neutralPose && !!poseCheck?.inRange);
-  const [poseActual, setPoseActual] = useState<PoseCheck | null>(null);
+  const [poseActual, setPoseActual] = useState<PoseSessionSummary | null>(null);
+  // Selama sesi mode pose: peringatan jika kepala keluar rentang.
+  const [poseRangeMonitor] = useState(() => new PoseRangeMonitor(POSE_MODE.warnAfterMs));
+  const [poseWarning, setPoseWarning] = useState(false);
+  const poseWarningRef = useRef(false);
   // Cek pitch test vs kalibrasi hanya bermakna jika pose keduanya sama.
   const samePoseAsCalibration =
     (pairedSetup?.poseCondition ?? POSE_CONDITION) === poseSel.condition;
@@ -230,17 +235,15 @@ export default function CalibrationSession({ layout, prefill }: CalibrationSessi
   const resolution = pairedSetup?.resolution ?? resolutionSel;
   const frameRate = pairedSetup?.frameRate ?? frameRateSel;
   const widthText = pairedSetup ? String(pairedSetup.screenWidthCm) : screenWidthCm;
-  const conditionText = pairedSetup ? String(pairedSetup.viewingDistanceConditionCm) : distanceConditionSel;
   const distanceText = pairedSetup ? String(pairedSetup.viewingDistanceCm) : viewingDistanceSel;
 
   const requested = VIDEO_RESOLUTIONS[resolution];
   const cameraMatch = settingsMatch(cameraInfo, requested.width, requested.height, frameRate);
   const pairedCameraMatch = !pairedSetup || matchesCalibration(cameraInfo, pairedSetup);
 
-  const conditionCm = Number(conditionText);
   const typedDistance = parseNum(distanceText);
   const distanceOutsideCondition =
-    distanceText.trim() !== "" && !isViewingDistanceInCondition(conditionCm, typedDistance);
+    distanceText.trim() !== "" && !isViewingDistanceInRange(typedDistance);
 
   // Daftar webcam. Label baru terisi setelah izin kamera diberikan, jadi
   // dibaca ulang setiap kali kamera (re)start atau perangkat dicolok/dicabut.
@@ -322,9 +325,19 @@ export default function CalibrationSession({ layout, prefill }: CalibrationSessi
   const driftCheckRef = useRef<DriftCheck | null>(null);
 
   // FPS live hanya ditampilkan di layar setup (tidak render ulang saat sesi).
+  const fpsLogCountRef = useRef(0);
   const handleLiveFps = useCallback((fps: LiveFps) => {
     if (stageRef.current === "setup") setLiveFps(fps);
-  }, []);
+    // Dipanggil +-1x/detik; tulis ke log live tiap 5 detik.
+    fpsLogCountRef.current += 1;
+    if (fpsLogCountRef.current % 5 === 0) {
+      liveLog(
+        isTest ? "test" : "kalibrasi",
+        `fps kamera ${fps.cameraFps.toFixed(1)} · diproses ${fps.processedFps.toFixed(1)}`,
+        fps.processedFps < 20 ? "warn" : "info"
+      );
+    }
+  }, [isTest]);
 
   const changeStage = (next: Stage) => {
     stageRef.current = next;
@@ -344,7 +357,6 @@ export default function CalibrationSession({ layout, prefill }: CalibrationSessi
         pid: session.participantId,
         cal: session.sessionId,
         w: String(session.screenWidthCm),
-        dc: String(session.viewingDistanceConditionCm),
         d: String(session.viewingDistanceCm),
       });
       setTestGridHref(`/test-grid?${q.toString()}`);
@@ -374,12 +386,8 @@ export default function CalibrationSession({ layout, prefill }: CalibrationSessi
       } else {
         setHeadPoseResult({ cal: readHeadPoseBaseline(session.pairedSessionId), test: pose });
       }
-      // Pose aktual selama sesi (median), dibanding target.
-      setPoseActual(
-        session.pose.condition !== POSE_CONDITION && Number.isFinite(session.pose.refPitchDeg)
-          ? checkPose(session.pose, pose.pitch, pose.yaw)
-          : null
-      );
+      // Pose aktual selama sesi (median & % frame di rentang), dibanding target.
+      setPoseActual(poseSessionSummary(logRef.current, session.pose));
     }
 
     // Ubah stage SEBELUM keluar layar penuh agar listener
@@ -488,6 +496,59 @@ export default function CalibrationSession({ layout, prefill }: CalibrationSessi
   });
   const { activeDot: driftDot, activePointRef: driftPointRef } = driftSequence;
 
+  // ===== LOG AKTIVITAS LIVE (lib/liveLog.ts; panel Ctrl+Shift+L / console) =====
+  const logScope = isTest ? "test" : "kalibrasi";
+  useEffect(() => {
+    liveLog(logScope, `tahap: ${stage}${sessionId ? ` · sesi ${sessionId}` : ""}`);
+  }, [logScope, stage, sessionId]);
+  useEffect(() => {
+    if (activeDot) liveLog(logScope, `titik ${activeDot.order}/${pointCount} (x=${activeDot.x}%, y=${activeDot.y}%)`);
+  }, [logScope, activeDot, pointCount]);
+  useEffect(() => {
+    if (driftDot) liveLog(logScope, "drift check: titik tengah muncul");
+  }, [logScope, driftDot]);
+  useEffect(() => {
+    if (driftCheck?.models) {
+      const d = Object.entries(driftCheck.models)
+        .map(([k, m]) => `${k} ${Number.isFinite(m.offsetDeg) ? m.offsetDeg.toFixed(2) : "-"}° (${m.status})`)
+        .join(", ");
+      liveLog(logScope, `drift check #${driftCheck.attempt}: ${driftCheck.nFrames} frame · ${d}`);
+    }
+  }, [logScope, driftCheck]);
+  useEffect(() => {
+    if (cameraInfo)
+      liveLog(
+        logScope,
+        `kamera: ${cameraInfo.label || cameraInfo.deviceId || "default"} · ${cameraInfo.width ?? "?"}x${cameraInfo.height ?? "?"} @ ${cameraInfo.frameRate ?? "?"} fps`
+      );
+  }, [logScope, cameraInfo]);
+  useEffect(() => {
+    if (message) liveLog(logScope, message, "warn");
+  }, [logScope, message]);
+  useEffect(() => {
+    if (poseWarning) liveLog(logScope, "pose kepala di luar rentang 5–20° > 500 ms", "warn");
+  }, [logScope, poseWarning]);
+  useEffect(() => {
+    if (stage === "setup" && headStill.stable) liveLog(logScope, "kepala diam (siap mulai)");
+  }, [logScope, stage, headStill.stable]);
+  useEffect(() => {
+    if (!summary) return;
+    const low = summary.points.filter((p) => p.validFixation < MIN_VALID_FIXATION_SAMPLES).map((p) => p.pointId);
+    liveLog(
+      logScope,
+      `selesai: ${summary.totalFrames} frame, valid ${summary.validFrames} · ${summary.durationS.toFixed(1)} s · kamera ${summary.cameraFps.toFixed(1)} fps, diproses ${summary.processedFps.toFixed(1)} fps` +
+        (low.length ? ` · titik kurang data: ${low.join(", ")}` : ""),
+      low.length ? "warn" : "info"
+    );
+  }, [logScope, summary]);
+  useEffect(() => {
+    if (downloaded) liveLog(logScope, "CSV sesi diunduh");
+  }, [logScope, downloaded]);
+  useEffect(() => {
+    if (driftDownloaded) liveLog(logScope, "CSV drift diunduh");
+  }, [logScope, driftDownloaded]);
+  useFaceValidLog(logScope, faceIsValid, stage !== "setup" && stage !== "finished");
+
   const startDriftAttempt = (text: string) => {
     driftAttemptRef.current += 1;
     fixationDetector.reset();
@@ -538,6 +599,20 @@ export default function CalibrationSession({ layout, prefill }: CalibrationSessi
 
       if (stageRef.current !== "calibrating") return;
 
+      // Mode pose: peringatan kecil di layar jika kepala keluar rentang 5–20°
+      // (atau sumbu lain bergeser) lebih dari POSE_MODE.warnAfterMs.
+      const sessionPose = sessionRef.current?.pose;
+      if (sessionPose?.axis) {
+        const check = frame.faceValid
+          ? framePose(sessionPose, frame.facialTransformationMatrix)
+          : null;
+        const warn = poseRangeMonitor.update(frame.timestamp, check);
+        if (warn !== poseWarningRef.current) {
+          poseWarningRef.current = warn;
+          setPoseWarning(warn);
+        }
+      }
+
       // Detektor tetap diberi frame selama jeda awal (sebelum titik pertama)
       // agar jendelanya sudah terisi saat titik muncul.
       const fixation = fixationDetector.update(frame);
@@ -582,6 +657,7 @@ export default function CalibrationSession({ layout, prefill }: CalibrationSessi
       liveYawMon,
       pitchBaseline,
       pitchMonitor,
+      poseRangeMonitor,
     ]
   );
 
@@ -620,15 +696,10 @@ export default function CalibrationSession({ layout, prefill }: CalibrationSessi
       return;
     }
 
-    if (!viewingDistanceRangeOf(conditionCm)) {
-      setMessage("Pilih kondisi jarak 45, 55, atau 65 cm.");
-      return;
-    }
     const distanceCm = typedDistance;
-    if (!isViewingDistanceInCondition(conditionCm, distanceCm)) {
+    if (!isViewingDistanceInRange(distanceCm)) {
       setMessage(
-        `Isi jarak aktual mata ke layar hasil ukur. Untuk kondisi ${conditionCm} cm, ` +
-          `jaraknya harus ${viewingDistanceRangeLabel(conditionCm)} cm.`
+        `Isi jarak aktual mata ke layar hasil ukur. Jaraknya harus ${VIEWING_DISTANCE_LABEL} cm.`
       );
       return;
     }
@@ -665,7 +736,7 @@ export default function CalibrationSession({ layout, prefill }: CalibrationSessi
       return;
     }
     if (!poseReady) {
-      setMessage(`Arahkan kepala ke ${poseSel.label} sampai indikator pose hijau.`);
+      setMessage(`Arahkan kepala (${poseSel.label}) sampai indikator pose hijau.`);
       return;
     }
     if (!headReady) {
@@ -695,7 +766,7 @@ export default function CalibrationSession({ layout, prefill }: CalibrationSessi
       screenH: window.screen.height,
       devicePixelRatio: window.devicePixelRatio,
       screenWidthCm: widthCm,
-      viewingDistanceConditionCm: conditionCm,
+      viewingDistanceConditionCm: VIEWING_DISTANCE_CONDITION,
       viewingDistanceCm: distanceCm,
       camera: cameraSessionInfo(cameraType, cameraInfo, requested.width, requested.height, frameRate),
       pose: poseSel,
@@ -715,7 +786,7 @@ export default function CalibrationSession({ layout, prefill }: CalibrationSessi
         trackHeight: cameraInfo.height,
         trackFrameRate: cameraInfo.frameRate,
         screenWidthCm: widthCm,
-        viewingDistanceConditionCm: conditionCm,
+        viewingDistanceConditionCm: VIEWING_DISTANCE_CONDITION,
         viewingDistanceCm: distanceCm,
         poseCondition: poseSel.condition,
       });
@@ -733,6 +804,9 @@ export default function CalibrationSession({ layout, prefill }: CalibrationSessi
     setTestPitchChange(null);
     setHeadPoseResult(null);
     setPoseActual(null);
+    poseRangeMonitor.reset();
+    poseWarningRef.current = false;
+    setPoseWarning(false);
     setExportError(null);
 
     changeStage("calibrating");
@@ -827,7 +901,8 @@ export default function CalibrationSession({ layout, prefill }: CalibrationSessi
           ? { check: driftCheck, corrected: correctedResults[gazeModelKind] }
           : null,
         headPoseResult,
-        regionResult.filtered?.[gazeModelKind] ?? null
+        regionResult.filtered?.[gazeModelKind] ?? null,
+        poseActual
       ),
       `test-evaluation_${session.layoutId}_${session.sessionId}_${gazeModelKind}.csv`
     );
@@ -1016,7 +1091,7 @@ export default function CalibrationSession({ layout, prefill }: CalibrationSessi
               </p>
             )}
 
-            <div className="mb-4 grid grid-cols-1 gap-3 text-left sm:grid-cols-3">
+            <div className="mb-4 grid grid-cols-1 gap-3 text-left sm:grid-cols-2">
               <label className="block text-sm font-medium text-gray-700">
                 Lebar layar (cm)
                 <input
@@ -1031,22 +1106,7 @@ export default function CalibrationSession({ layout, prefill }: CalibrationSessi
                 />
               </label>
               <label className="block text-sm font-medium text-gray-700">
-                Kondisi jarak
-                <select
-                  value={conditionText}
-                  onChange={(e) => setDistanceConditionSel(e.target.value)}
-                  disabled={locked}
-                  className="mt-1 w-full rounded-lg border border-gray-300 px-2 py-2 font-normal disabled:bg-gray-100"
-                >
-                  {PHYSICAL_SETUP.viewingDistanceConditionsCm.map((c) => (
-                    <option key={c} value={c}>
-                      {c} cm ({viewingDistanceRangeLabel(c)})
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <label className="block text-sm font-medium text-gray-700">
-                Jarak aktual (cm)
+                Jarak aktual (cm, {VIEWING_DISTANCE_LABEL})
                 <input
                   type="number"
                   inputMode="decimal"
@@ -1054,7 +1114,7 @@ export default function CalibrationSession({ layout, prefill }: CalibrationSessi
                   value={distanceText}
                   onChange={(e) => setViewingDistanceSel(e.target.value)}
                   disabled={locked}
-                  placeholder={viewingDistanceRangeLabel(conditionCm)}
+                  placeholder={VIEWING_DISTANCE_LABEL}
                   className="mt-1 w-full rounded-lg border border-gray-300 px-3 py-2 font-normal disabled:bg-gray-100"
                 />
               </label>
@@ -1062,8 +1122,8 @@ export default function CalibrationSession({ layout, prefill }: CalibrationSessi
 
             {distanceOutsideCondition && (
               <p className="mb-4 rounded-lg bg-red-50 p-2 text-left text-xs text-red-800">
-                Jarak {distanceText} cm tidak masuk kondisi {conditionCm} cm (
-                {viewingDistanceRangeLabel(conditionCm)} cm). Atur ulang posisi duduk.
+                Jarak {distanceText} cm di luar rentang {VIEWING_DISTANCE_LABEL} cm. Atur ulang
+                posisi duduk.
               </p>
             )}
 
@@ -1075,9 +1135,9 @@ export default function CalibrationSession({ layout, prefill }: CalibrationSessi
                   kanan dengan penggaris.
                 </li>
                 <li>
-                  Jarak: pilih kondisi 45, 55, atau 65 cm, atur kursi, ukur jarak
-                  mata ke layar dengan meteran, lalu isi nilai sebenarnya
-                  (45 → 41–50, 55 → 51–60, 65 → 61–70 cm).
+                  Jarak: peserta duduk senyamannya di {VIEWING_DISTANCE_LABEL} cm dengan
+                  kepala di tengah panduan. Ukur jarak mata ke layar dengan meteran, lalu isi
+                  nilai sebenarnya.
                 </li>
                 <li>
                   Kamera: pastikan setting yang didapat sesuai pilihan dan FPS
@@ -1101,40 +1161,21 @@ export default function CalibrationSession({ layout, prefill }: CalibrationSessi
 
             <div className="mb-4 rounded-lg border border-gray-200 p-3 text-left">
               <p className="mb-2 text-sm font-semibold text-gray-800">Kondisi pose kepala</p>
-              <div className="grid grid-cols-2 gap-3">
-                <label className="block text-sm font-medium text-gray-700">
-                  Arah
-                  <select
-                    value={poseDirSel}
-                    onChange={(e) => setPoseDirSel(e.target.value)}
-                    className="mt-1 w-full rounded-lg border border-gray-300 px-2 py-2 font-normal"
-                  >
-                    <option value={POSE_CONDITION}>Netral</option>
-                    {POSE_DIRECTIONS.map((d) => (
-                      <option key={d.id} value={d.id}>
-                        {d.label}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-                <label className="block text-sm font-medium text-gray-700">
-                  Level
-                  <select
-                    value={isPoseMode ? poseLevelSel : ""}
-                    onChange={(e) => setPoseLevelSel(Number(e.target.value))}
-                    disabled={!isPoseMode}
-                    className="mt-1 w-full rounded-lg border border-gray-300 px-2 py-2 font-normal disabled:bg-gray-100"
-                  >
-                    {/* Netral tidak memakai level: tampilkan "—" saja. */}
-                    {!isPoseMode && <option value="">—</option>}
-                    {POSE_MODE.levelsDeg.map((l) => (
-                      <option key={l} value={l}>
-                        {l}°{l === 25 ? " (uji ketahanan)" : ""}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-              </div>
+              <label className="block text-sm font-medium text-gray-700">
+                Arah
+                <select
+                  value={poseDirSel}
+                  onChange={(e) => setPoseDirSel(e.target.value)}
+                  className="mt-1 w-full rounded-lg border border-gray-300 px-2 py-2 font-normal"
+                >
+                  <option value={POSE_CONDITION}>Netral</option>
+                  {POSE_DIRECTIONS.map((d) => (
+                    <option key={d.id} value={d.id}>
+                      {d.label} ({POSE_MODE.rangeDeg.min}–{POSE_MODE.rangeDeg.max}°)
+                    </option>
+                  ))}
+                </select>
+              </label>
               {isTest && !samePoseAsCalibration && (
                 <p className="mt-2 text-xs text-gray-600">
                   Pose berbeda dari kalibrasi pasangan (
@@ -1209,6 +1250,13 @@ export default function CalibrationSession({ layout, prefill }: CalibrationSessi
               {activeDot.order} / {pointCount}
             </div>
           )}
+
+          {poseWarning && sessionInfo?.pose.axis && (
+            <div className="absolute left-1/2 top-3 -translate-x-1/2 rounded bg-amber-100 px-3 py-1 text-xs text-amber-900">
+              Posisi kepala keluar rentang ({sessionInfo.pose.label}). Kembalikan kepala ke posisi
+              awal, mata tetap menatap titik.
+            </div>
+          )}
         </div>
       )}
 
@@ -1250,7 +1298,7 @@ export default function CalibrationSession({ layout, prefill }: CalibrationSessi
         >
           {sessionInfo && <CameraSummary session={sessionInfo} summary={summary} />}
           {testPitchChange !== null && <PitchResult change={testPitchChange} />}
-          {poseActual && sessionInfo && <PoseResult pose={sessionInfo.pose} check={poseActual} />}
+          {poseActual && sessionInfo && <PoseResult pose={sessionInfo.pose} summary={poseActual} />}
           {!isTest && (
             <div className="mb-6 text-sm">
               <button
@@ -1305,6 +1353,12 @@ export default function CalibrationSession({ layout, prefill }: CalibrationSessi
           {gazeNote && (
             <p className="mb-4 rounded-lg bg-amber-50 p-3 text-sm text-amber-900">{gazeNote}</p>
           )}
+          {isTest && demoHref && (
+            <LmsTaskLink
+              href={`${demoHref.replace("/gaze-demo?", "/lms?")}&model=${gazeModelKind}`}
+              ready={downloaded && (!driftCheck || driftDownloaded)}
+            />
+          )}
         </SessionSummaryCard>
       )}
     </main>
@@ -1313,18 +1367,22 @@ export default function CalibrationSession({ layout, prefill }: CalibrationSessi
 
 const fmtDeg = (v: number) => `${Math.abs(v).toFixed(1).replace(".", ",")}°`;
 
-// Petunjuk arah gerak kepala agar pose masuk target.
+// Petunjuk arah gerak kepala agar pose masuk rentang (selisih dalam derajat
+// mentah: pitch + = tundukkan, yaw + = menoleh ke kiri).
 function poseHints(pose: PoseSetting, c: PoseCheck): string[] {
   const hints: string[] = [];
-  const pitchAxis = pose.targetPitchDeg !== 0;
-  const needPitch = pitchAxis ? pose.targetPitchDeg - c.dPitch : -c.dPitch;
-  const needYaw = pitchAxis ? -c.dYaw : pose.targetYawDeg - c.dYaw;
-  const limitPitch = pitchAxis ? POSE_MODE.toleranceDeg : POSE_MODE.offAxisMaxDeg;
-  const limitYaw = pitchAxis ? POSE_MODE.offAxisMaxDeg : POSE_MODE.toleranceDeg;
-  if (Math.abs(needPitch) > limitPitch) {
+  if (!pose.axis) return hints;
+  // Sumbu arah pose: kurang dari batas bawah -> ke batas bawah; lebih -> ke batas atas.
+  const edge = c.axisDeg < pose.rangeMinDeg ? pose.rangeMinDeg : c.axisDeg > pose.rangeMaxDeg ? pose.rangeMaxDeg : NaN;
+  const needAxis = Number.isFinite(edge) ? pose.sign * (edge - c.axisDeg) : 0;
+  // Sumbu lain: kembali ke netral.
+  const needOff = Math.abs(c.offAxisDeg) > POSE_MODE.offAxisMaxDeg ? -c.offAxisDeg : 0;
+  const needPitch = pose.axis === "pitch" ? needAxis : needOff;
+  const needYaw = pose.axis === "yaw" ? needAxis : needOff;
+  if (needPitch !== 0) {
     hints.push(`${needPitch > 0 ? "tundukkan" : "angkat"} kepala ±${fmtDeg(needPitch)}`);
   }
-  if (Math.abs(needYaw) > limitYaw) {
+  if (needYaw !== 0) {
     hints.push(`menoleh ke ${needYaw > 0 ? "kiri" : "kanan"} ±${fmtDeg(needYaw)}`);
   }
   return hints;
@@ -1355,13 +1413,19 @@ function PoseGuide({
   const k = S / 2 / R;
   const px = (dYaw: number) => S / 2 - Math.max(-R, Math.min(R, dYaw)) * k;
   const py = (dPitch: number) => S / 2 + Math.max(-R, Math.min(R, dPitch)) * k;
-  const pitchAxis = pose.targetPitchDeg !== 0;
-  const tol = POSE_MODE.toleranceDeg;
+  const pitchAxis = pose.axis === "pitch";
   const off = POSE_MODE.offAxisMaxDeg;
-  // Zona target dalam derajat: [yawMin, yawMax] x [pitchMin, pitchMax]
-  const [y0, y1] = pitchAxis ? [-off, off] : [pose.targetYawDeg - tol, pose.targetYawDeg + tol];
-  const [p0, p1] = pitchAxis ? [pose.targetPitchDeg - tol, pose.targetPitchDeg + tol] : [-off, off];
+  // Pita target dalam derajat mentah: [yawMin, yawMax] x [pitchMin, pitchMax]
+  const a = pose.sign * pose.rangeMinDeg;
+  const b = pose.sign * pose.rangeMaxDeg;
+  const band: [number, number] = [Math.min(a, b), Math.max(a, b)];
+  const [y0, y1] = pitchAxis ? [-off, off] : band;
+  const [p0, p1] = pitchAxis ? band : [-off, off];
+  // Garis anjuran (tengah rentang).
+  const sx = px(pose.targetYawDeg);
+  const sy = py(pose.targetPitchDeg);
   const hints = check ? poseHints(pose, check) : [];
+  const range = `${pose.rangeMinDeg}–${pose.rangeMaxDeg}°`;
 
   return (
     <div className="mt-3 flex items-start gap-3">
@@ -1376,6 +1440,11 @@ function PoseGuide({
           fill={check?.inRange ? "#bbf7d0" : "#fde68a"}
           stroke={check?.inRange ? "#16a34a" : "#d97706"}
         />
+        {pitchAxis ? (
+          <line x1={px(off)} x2={px(-off)} y1={sy} y2={sy} stroke="#6b7280" strokeDasharray="3 2" />
+        ) : (
+          <line x1={sx} x2={sx} y1={py(-off)} y2={py(off)} stroke="#6b7280" strokeDasharray="3 2" />
+        )}
         <circle cx={S / 2} cy={S / 2} r={3} fill="#9ca3af" />
         {check && (
           <circle
@@ -1395,37 +1464,44 @@ function PoseGuide({
         {check ? (
           <>
             <p className="text-gray-700">
-              Sekarang: {check.dPitch >= 0 ? "menunduk" : "mendongak"} {fmtDeg(check.dPitch)},
-              menoleh {check.dYaw >= 0 ? "kiri" : "kanan"} {fmtDeg(check.dYaw)}
+              Sekarang: <strong>{fmtDeg(check.axisDeg)}</strong> ke arah target
+              {check.axisDeg < 0 ? " (berlawanan arah)" : ""}; sumbu lain {fmtDeg(check.offAxisDeg)}
             </p>
             <p className={`mt-1 font-medium ${check.inRange ? "text-green-700" : "text-amber-700"}`}>
-              {check.inRange ? "✓ Pose sesuai. Tahan sampai tombol mulai aktif." : `Arahkan: ${hints.join(", ")}`}
+              {check.inRange
+                ? "✓ Pose sesuai. Tahan sampai tombol mulai aktif."
+                : `Arahkan: ${hints.join(", ")}`}
             </p>
           </>
         ) : (
           <p className="text-gray-500">Mengukur pose kepala...</p>
         )}
         <p className="mt-2 text-gray-500">
-          Titik abu-abu = posisi netral. Kotak = target (±{tol}°; sumbu lain maks. {off}°). Mata
-          tetap menatap titik di layar, kepala yang diputar.
+          Titik abu-abu = posisi netral. Pita = rentang {range} (sumbu lain maks. {off}°). Garis
+          putus-putus = anjuran sekitar {fmtDeg(POSE_MODE.suggestedDeg)}; sudut berapa pun di
+          dalam pita boleh dan dicatat. Mata tetap menatap titik di layar, kepala yang diputar.
         </p>
       </div>
     </div>
   );
 }
 
-// Ringkasan sesi mode pose: pose aktual (median) dibanding target.
-function PoseResult({ pose, check }: { pose: PoseSetting; check: PoseCheck }) {
+// Ringkasan sesi mode pose: pose aktual (median) & % frame di dalam rentang.
+// Peringatan jika median di luar rentang atau < 80% frame di dalam rentang.
+const POSE_IN_RANGE_OK_PCT = 80;
+
+function PoseResult({ pose, summary }: { pose: PoseSetting; summary: PoseSessionSummary }) {
+  const ok = summary.inRange && summary.inRangePct >= POSE_IN_RANGE_OK_PCT;
   return (
     <p
       className={`mb-6 rounded-lg p-3 text-sm ${
-        check.inRange ? "bg-gray-50 text-gray-700" : "bg-amber-50 text-amber-900"
+        ok ? "bg-gray-50 text-gray-700" : "bg-amber-50 text-amber-900"
       }`}
     >
-      {check.inRange ? "✓" : "⚠"} Pose aktual selama sesi (target {pose.label}):{" "}
-      {check.dPitch >= 0 ? "menunduk" : "mendongak"} {fmtDeg(check.dPitch)}, menoleh{" "}
-      {check.dYaw >= 0 ? "kiri" : "kanan"} {fmtDeg(check.dYaw)}.
-      {!check.inRange && " Di luar rentang target; catat, dan pertimbangkan mengulang sesi ini."}
+      {ok ? "✓" : "⚠"} Pose aktual selama sesi ({pose.label}): <strong>{fmtDeg(summary.axisDeg)}</strong>{" "}
+      (median), sumbu lain {fmtDeg(summary.offAxisDeg)};{" "}
+      {summary.inRangePct.toFixed(0)}% frame di dalam rentang.
+      {!ok && " Kepala sering keluar rentang; catat, dan pertimbangkan mengulang sesi ini."}
     </p>
   );
 }
@@ -1558,5 +1634,24 @@ function CameraSummary({ session, summary }: { session: SessionInfo; summary: Se
         </p>
       )}
     </section>
+  );
+}
+
+// Tautan ke tugas LMS (app/lms) setelah test grid; memakai kalibrasi & model yang sama.
+function LmsTaskLink({ href, ready }: { href: string; ready: boolean }) {
+  return (
+    <div className="mb-6 rounded-lg border border-indigo-200 bg-indigo-50 p-4 text-sm text-indigo-900">
+      <p className="mb-2 font-semibold">Tugas LMS (eye tracking saat navigasi)</p>
+      {ready ? (
+        <Link
+          href={href}
+          className="inline-block rounded-lg bg-indigo-700 px-4 py-2 font-medium text-white hover:bg-indigo-800"
+        >
+          Mulai Tugas LMS
+        </Link>
+      ) : (
+        <p className="text-xs">Unduh semua data test grid dulu, baru tombol ini aktif.</p>
+      )}
+    </div>
   );
 }

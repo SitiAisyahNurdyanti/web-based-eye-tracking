@@ -36,7 +36,9 @@ Untuk pengembangan (bukan pengambilan data), pakai `npm run dev`.
    Next.js yang bisa mengganggu peserta).
 2. Zoom browser 100% (**Ctrl + 0**).
 3. Ukur **lebar layar** laptop yang dipakai (area tampilan, tanpa bingkai) dan
-   **jarak mata–layar** (protokol: 45, 50, 55, dan 60 cm per peserta), lalu isi angka sebenarnya di form.
+   **jarak mata–layar** (protokol sejak 10 Des 2026: satu rentang **45–60 cm**, peserta duduk
+   senyamannya dengan kepala di tengah panduan), lalu isi angka sebenarnya di form. Kolom
+   `viewing_distance_condition_cm` berisi `45-60` (data lama: 45/55/65).
 4. Pakai ID peserta baru dan unik (mis. `PL01`).
 5. Alur: `/calibration-13` → Download CSV → Lanjut ke Test Grid → Download CSV →
    (opsional) Coba Demo Region. Semua langkah harus di **tab yang sama**.
@@ -139,21 +141,30 @@ kalibrasinya. Matriks lengkap per frame tetap ada di CSV mentah (`matrix_0..15`)
 
 ## Mode pose (kalibrasi/test dengan kepala diputar)
 
-Di layar setup ada pilihan **Kondisi pose kepala**: Netral, atau arah (menunduk,
-mendongak, menoleh kiri, menoleh kanan) × level (5, 10, 15, 25 derajat). Pengaturan
-ada di `POSE_MODE` dan `POSE_DIRECTIONS` (`config.ts`), kodenya `lib/eyetracking/pose.ts`.
+Di layar setup ada pilihan **Kondisi pose kepala**: Netral, atau satu dari 4 arah
+(menunduk, mendongak, menoleh kiri, menoleh kanan) dengan **rentang 5–20 derajat**
+(keputusan dosbing 10 Des 2026; sebelumnya level 5/10/15/25). Pengaturan ada di
+`POSE_MODE` dan `POSE_DIRECTIONS` (`config.ts`), kodenya `lib/eyetracking/pose.ts`.
 
 1. Jalankan **kalibrasi Netral dulu** untuk peserta itu. Median pitch & yaw-nya jadi
    posisi acuan (disimpan per ID partisipan di tab yang sama).
-2. Pilih arah + level. Diagram menunjukkan posisi kepala sekarang dan kotak target.
-   Tombol Mulai aktif jika sumbu target di dalam level ± 2,5 derajat, sumbu lain
-   maksimal 4 derajat dari netral, dan kepala diam 2 detik.
-3. Setelah sesi, ringkasan menampilkan pose aktual (median) dibanding target.
+2. Pilih arah. Diagram menunjukkan posisi kepala sekarang, pita 5–20 derajat, dan garis
+   anjuran di tengah (±12,5 derajat, supaya sudut peserta tidak menumpuk di dekat 5).
+   Tombol Mulai aktif jika sudut di dalam pita, sumbu lain maksimal 4 derajat dari
+   netral, dan kepala diam 2 detik.
+3. Selama sesi, muncul peringatan kecil di atas layar jika kepala keluar rentang lebih
+   dari 0,5 detik.
+4. Setelah sesi, ringkasan menampilkan sudut aktual (median) dan % frame di dalam rentang
+   (peringatan jika < 80%).
 
 Tanda: pitch + = menunduk, yaw + = menoleh ke kiri peserta (dicek dari data pilot).
-CSV mentah dan evaluasi: `pose_condition` (mis. `pitch_down_10`) +
-`pose_target_pitch_deg`, `pose_target_yaw_deg`, `pose_ref_pitch_deg`, `pose_ref_yaw_deg`,
-`pose_ref_session_id`. Test grid memakai model dari **satu** kalibrasi pasangannya.
+CSV mentah dan evaluasi: `pose_condition` (nama arah, mis. `pitch_down`; data lama
+`pitch_down_10`) + `pose_target_pitch_deg`, `pose_target_yaw_deg` (sudut anjuran),
+`pose_ref_pitch_deg`, `pose_ref_yaw_deg`, `pose_ref_session_id`, `pose_range_min_deg`,
+`pose_range_max_deg`. CSV mentah per frame: `head_pitch_rel_deg`, `head_yaw_rel_deg`
+(relatif netral), `pose_axis_deg` (besar putaran ke arah pose), `pose_in_range`.
+CSV evaluasi: `pose_actual_axis_deg`, `pose_actual_off_axis_deg`, `pose_in_range_pct`.
+Test grid memakai model dari **satu** kalibrasi pasangannya.
 Model gabungan (netral + pose) dilatih di notebook. Cek pitch test vs kalibrasi hanya
 ditampilkan jika pose keduanya sama.
 
@@ -218,3 +229,46 @@ Fitur dan model di browser sudah dicek **identik** dengan `gaze_pipeline.py` /
 scikit-learn pada data pilot (selisih < 1e-13). Ukuran grid diatur di
 `GAZE_REGION` (`lib/eyetracking/config.ts`). Default **4×2** dipilih dari data
 pilot (notebook bagian 12).
+
+## Tugas LMS (eye tracking saat navigasi)
+
+Alur: kalibrasi → test grid → unduh data → tombol **Mulai Tugas LMS**
+(`/lms?cal=<id kalibrasi>&pid=P01&model=ridge|svr|mlp`). Harus di tab yang sama,
+karena model dilatih dari data kalibrasi di `sessionStorage`. Tambah `&debug=1`
+untuk melihat garis AOI (jangan dipakai saat ambil data).
+
+Tugas peserta: Dashboard → Courses → Course A → Konten 4 → **Mark as done**
+(akhir sesi). Layar penuh wajib; kamera & log tidak restart saat pindah halaman
+(`app/lms/layout.tsx`).
+
+AOI ditandai `data-aoi` di halaman (id di `lib/lms/config.ts`):
+`global.sidebar`, `dash.summary`, `dash.tasks`, `courses.card_a..f`,
+`course.info`, `course.item_1..6`, `content.title`, `content.para_1`,
+`content.image`, `content.para_2`, `content.para_3`, `content.done`.
+Tatapan di luar AOI = `none`.
+
+File yang diunduh di akhir sesi:
+
+| File | Isi |
+|---|---|
+| `lms_gaze_*.csv` | per frame: waktu (epoch ms), halaman, fitur mata, pose kepala, tebakan gaze (0–1 dan px, sebelum/sesudah One Euro), scroll, AOI, posisi mouse, status layar penuh |
+| `lms_events_*.csv` | mulai tugas, masuk halaman, klik (termasuk klik di bagian yang tidak bisa diklik), akhir scroll, keluar layar penuh, pindah tab, Mark as done |
+| `lms_aoi_*.csv` | kotak AOI per halaman dalam koordinat dokumen (sidebar: koordinat layar, `fixed_on_screen=1`) |
+| `lms_meta_*.json` | peserta, ID kalibrasi, model, ukuran layar, waktu mulai/selesai |
+
+Fitur mata ikut disimpan sehingga tebakan bisa dihitung ulang offline dengan
+model lain (bundle JSON dari kalibrasi).
+
+## Log aktivitas live (untuk peneliti)
+
+Semua halaman (kalibrasi, test grid, demo region, LMS) menulis log aktivitas ke
+console browser (F12 → Console, cari label `ET`) dan ke panel log:
+**Ctrl+Shift+L** atau tombol **Log** di pojok kiri bawah (tombol disembunyikan
+saat layar penuh agar tidak mengganggu peserta; Ctrl+Shift+L tetap bisa).
+Panel bisa **Unduh** (.txt) dan **Bersihkan**. Isi log: tahap sesi, titik
+kalibrasi, kamera & FPS (tiap 5 detik), wajah hilang > 500 ms, pose di luar
+rentang, drift check, ringkasan akhir; di LMS juga pindah halaman, klik, scroll,
+keluar layar penuh, AOI yang dilihat (>= 200 ms) dan status tiap 5 detik.
+Baris log juga dikirim ke `app/api/log` dan dicetak di terminal `npm run dev`/`npm start` (awalan `[ET]`, peringatan berwarna kuning).
+Log ini hanya alat pantau; data penelitian tetap dari CSV.
+Catatan: saat `npm run dev`, beberapa baris bisa muncul dobel (React Strict Mode).

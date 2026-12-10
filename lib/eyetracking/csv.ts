@@ -4,8 +4,9 @@ import type { GazeModelKind } from "@/lib/eyetracking/config";
 import { appliedOffset, type DriftCheck } from "@/lib/gaze/drift";
 import type { TestRegionResult } from "@/lib/gaze/testResult";
 
-import { EYE_INDICES, IRIS_INDICES, POSE_CONDITION, viewingDistanceRangeOf } from "./config";
-import type { HeadPoseSummary } from "./headPose";
+import { EYE_INDICES, IRIS_INDICES, PHYSICAL_SETUP, POSE_CONDITION } from "./config";
+import { headPitchDeg, headYawDeg, type HeadPoseSummary } from "./headPose";
+import { framePose, type PoseSessionSummary } from "./pose";
 import { cameraFpsOf } from "./summary";
 import type { LogRow, SessionInfo } from "./types";
 
@@ -41,7 +42,8 @@ const SESSION_SETUP_HEADERS = [
 
 function sessionSetupValues(session: SessionInfo): Cell[] {
   const c = session.camera;
-  const range = viewingDistanceRangeOf(session.viewingDistanceConditionCm);
+  // Rentang jarak tertutup [min, max] (sejak 10 Des 2026: 45–60 cm).
+  const range = PHYSICAL_SETUP.viewingDistanceRangeCm;
   return [
     c.cameraType,
     c.label,
@@ -56,25 +58,56 @@ function sessionSetupValues(session: SessionInfo): Cell[] {
     c.maxFrameRate,
     c.settingsMatch,
     session.viewingDistanceConditionCm,
-    range ? range.min : undefined, // rentang (min, max]: mis. 45 -> (40, 50] = 41–50 cm
-    range ? range.max : undefined,
+    range.min,
+    range.max,
   ];
 }
 
-// Kolom mode pose (raw & evaluasi). Target = selisih dari netral yang diminta;
-// ref = posisi netral peserta (dari kalibrasi netral). Pose aktual dihitung
-// dari matrix_0..15 (raw) atau kolom head_* (evaluasi).
+// Kolom mode pose (raw & evaluasi). Target = sudut anjuran (tengah rentang)
+// sebagai selisih dari netral; ref = posisi netral peserta (dari kalibrasi
+// netral); range = rentang sudut yang diperbolehkan pada sumbu arah pose.
 const POSE_HEADERS = [
   "pose_target_pitch_deg",
   "pose_target_yaw_deg",
   "pose_ref_pitch_deg",
   "pose_ref_yaw_deg",
   "pose_ref_session_id",
+  // Tambahan 10 Des 2026: rentang sudut (kosong untuk netral).
+  "pose_range_min_deg",
+  "pose_range_max_deg",
 ];
 
 function poseValues(session: SessionInfo): Cell[] {
   const p = session.pose;
-  return [p?.targetPitchDeg, p?.targetYawDeg, p?.refPitchDeg, p?.refYawDeg, p?.refSessionId];
+  return [
+    p?.targetPitchDeg,
+    p?.targetYawDeg,
+    p?.refPitchDeg,
+    p?.refYawDeg,
+    p?.refSessionId,
+    p?.rangeMinDeg,
+    p?.rangeMaxDeg,
+  ];
+}
+
+// Kolom per frame (raw): sudut kepala relatif netral & status rentang.
+// pose_axis_deg = besar putaran ke arah pose (+ = searah); pose_in_range =
+// di dalam rentang DAN sumbu lain <= offAxisMaxDeg. Kosong jika tidak ada
+// posisi netral/matriks; pose_* kosong untuk sesi netral.
+const POSE_FRAME_HEADERS = [
+  "head_pitch_rel_deg",
+  "head_yaw_rel_deg",
+  "pose_axis_deg",
+  "pose_in_range",
+];
+
+function poseFrameValues(session: SessionInfo, matrix: number[]): Cell[] {
+  const p = session.pose;
+  if (!p) return [undefined, undefined, undefined, undefined];
+  const relPitch = headPitchDeg(matrix) - p.refPitchDeg;
+  const relYaw = headYawDeg(matrix) - p.refYawDeg;
+  const c = p.axis ? framePose(p, matrix) : null;
+  return [relPitch, relYaw, c?.axisDeg, c ? c.inRange : undefined];
 }
 
 // Skema kolom tetap untuk raw log kalibrasi.
@@ -141,7 +174,9 @@ export function buildCalibrationCsv(rows: LogRow[], session: SessionInfo): strin
     "measured_delivered_frame_rate_fps", // FPS kamera (frame yang dikirim kamera)
     "measured_processed_frame_rate_fps", // FPS olahan (frame yang diproses MediaPipe)
     // Tambahan 3 Des 2026: mode pose (sudut relatif terhadap posisi netral).
-    ...POSE_HEADERS
+    ...POSE_HEADERS,
+    // Tambahan 10 Des 2026: pose per frame (rentang 5–20 derajat).
+    ...POSE_FRAME_HEADERS
   );
 
   const setup = sessionSetupValues(session);
@@ -198,6 +233,7 @@ export function buildCalibrationCsv(rows: LogRow[], session: SessionInfo): strin
     for (const lm of f.irisLandmarks) values.push(lm.x, lm.y, lm.z);
     values.push(...f.facialTransformationMatrix);
     values.push(...setup, f.cameraFrameCount, cameraFps, processedFps, ...pose);
+    values.push(...poseFrameValues(session, f.facialTransformationMatrix));
 
     return values.map(fmt).join(",");
   });
@@ -237,7 +273,9 @@ export function buildTestEvaluationCsv(
   drift: { check: DriftCheck; corrected: TestRegionResult } | null = null,
   headPose: { cal: HeadPoseSummary | null; test: HeadPoseSummary } | null = null,
   // Hasil yang sama setelah One Euro filter (tanpa drift correction).
-  filtered: TestRegionResult | null = null
+  filtered: TestRegionResult | null = null,
+  // Mode pose: sudut aktual (median) & % frame di dalam rentang (frame aturan A).
+  poseSummary: PoseSessionSummary | null = null
 ): string {
   const headers = [
     "record_type",
@@ -298,8 +336,18 @@ export function buildTestEvaluationCsv(
     // Tambahan 3 Des 2026: mode pose (sama di semua baris).
     "pose_condition",
     ...POSE_HEADERS,
+    // Tambahan 10 Des 2026: pose aktual test (sama di semua baris).
+    "pose_actual_axis_deg",
+    "pose_actual_off_axis_deg",
+    "pose_in_range_pct",
   ];
-  const poseCols: Cell[] = [session.pose?.condition ?? POSE_CONDITION, ...poseValues(session)];
+  const poseCols: Cell[] = [
+    session.pose?.condition ?? POSE_CONDITION,
+    ...poseValues(session),
+    poseSummary?.axisDeg,
+    poseSummary?.offAxisDeg,
+    poseSummary?.inRangePct,
+  ];
   const filteredCommon: Cell[] = [
     result.precisionRmsS2SDeg,
     filtered?.pointHitPct,

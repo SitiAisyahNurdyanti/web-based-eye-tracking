@@ -1,17 +1,26 @@
-// Mode pose: kalibrasi/test dengan kepala sengaja diputar ke arah & level
-// tertentu, relatif terhadap posisi netral peserta. Lihat POSE_MODE di config.
+// Mode pose: kalibrasi/test dengan kepala sengaja diputar ke satu arah,
+// relatif terhadap posisi netral peserta. Sudut boleh di mana saja di dalam
+// rentang POSE_MODE.rangeDeg (5–20°); sudut aktual dicatat per frame di CSV.
 
 import { POSE_CONDITION, POSE_DIRECTIONS, POSE_MODE } from "./config";
+import { headPitchDeg, headYawDeg } from "./headPose";
+import type { LogRow } from "./types";
 
 export type PoseDirectionId = (typeof POSE_DIRECTIONS)[number]["id"];
 export type PoseDirection = (typeof POSE_DIRECTIONS)[number];
 
 // Pose yang diminta untuk satu sesi (dicatat di CSV).
 export type PoseSetting = {
-  condition: string; // "netral" atau mis. "pitch_down_10"
-  label: string; // mis. "Menunduk 10°"
-  targetPitchDeg: number; // selisih dari netral (+ = menunduk)
-  targetYawDeg: number; // selisih dari netral (+ = menoleh ke kiri)
+  condition: string; // "netral" atau arah, mis. "pitch_down"
+  label: string; // mis. "Menunduk 5–20°"
+  axis: "pitch" | "yaw" | null; // null = netral
+  sign: 1 | -1 | 0; // arah positif pada sumbu (lihat POSE_DIRECTIONS)
+  rangeMinDeg: number; // NaN untuk netral
+  rangeMaxDeg: number;
+  // Sudut anjuran (tengah rentang) sebagai selisih dari netral, bertanda:
+  // pitch + = menunduk, yaw + = menoleh ke kiri. 0 untuk netral.
+  targetPitchDeg: number;
+  targetYawDeg: number;
   refPitchDeg: number; // posisi netral (NaN jika tidak ada)
   refYawDeg: number;
   refSessionId: string;
@@ -21,11 +30,10 @@ export function directionOf(id: string): PoseDirection | null {
   return POSE_DIRECTIONS.find((d) => d.id === id) ?? null;
 }
 
-export function poseSetting(
-  directionId: string,
-  levelDeg: number,
-  ref: NeutralPose | null
-): PoseSetting {
+const fmtRange = () =>
+  `${POSE_MODE.rangeDeg.min}–${POSE_MODE.rangeDeg.max}°`;
+
+export function poseSetting(directionId: string, ref: NeutralPose | null): PoseSetting {
   const dir = directionOf(directionId);
   const base = {
     refPitchDeg: ref?.pitch ?? NaN,
@@ -33,14 +41,28 @@ export function poseSetting(
     refSessionId: ref?.sessionId ?? "",
   };
   if (!dir) {
-    return { condition: POSE_CONDITION, label: "Netral", targetPitchDeg: 0, targetYawDeg: 0, ...base };
+    return {
+      condition: POSE_CONDITION,
+      label: "Netral",
+      axis: null,
+      sign: 0,
+      rangeMinDeg: NaN,
+      rangeMaxDeg: NaN,
+      targetPitchDeg: 0,
+      targetYawDeg: 0,
+      ...base,
+    };
   }
-  const delta = dir.sign * levelDeg;
+  const suggested = dir.sign * POSE_MODE.suggestedDeg;
   return {
-    condition: `${dir.id}_${levelDeg}`,
-    label: `${dir.label} ${levelDeg}°`,
-    targetPitchDeg: dir.axis === "pitch" ? delta : 0,
-    targetYawDeg: dir.axis === "yaw" ? delta : 0,
+    condition: dir.id,
+    label: `${dir.label} ${fmtRange()}`,
+    axis: dir.axis,
+    sign: dir.sign,
+    rangeMinDeg: POSE_MODE.rangeDeg.min,
+    rangeMaxDeg: POSE_MODE.rangeDeg.max,
+    targetPitchDeg: dir.axis === "pitch" ? suggested : 0,
+    targetYawDeg: dir.axis === "yaw" ? suggested : 0,
     ...base,
   };
 }
@@ -48,20 +70,91 @@ export function poseSetting(
 export type PoseCheck = {
   dPitch: number; // selisih dari netral sekarang
   dYaw: number;
-  onTarget: boolean; // sumbu target di dalam level ± toleransi
-  offAxisOk: boolean; // sumbu lain tetap dekat netral
+  // Besar putaran ke arah yang diminta (positif = searah). NaN untuk netral.
+  axisDeg: number;
+  offAxisDeg: number; // sumbu lain (harus dekat netral)
+  onTarget: boolean; // axisDeg di dalam rentang
+  offAxisOk: boolean;
   inRange: boolean;
 };
 
 export function checkPose(pose: PoseSetting, pitch: number, yaw: number): PoseCheck {
   const dPitch = pitch - pose.refPitchDeg;
   const dYaw = yaw - pose.refYawDeg;
-  const pitchAxis = pose.targetPitchDeg !== 0;
-  const onAxis = pitchAxis ? dPitch - pose.targetPitchDeg : dYaw - pose.targetYawDeg;
-  const offAxis = pitchAxis ? dYaw : dPitch;
-  const onTarget = Math.abs(onAxis) <= POSE_MODE.toleranceDeg;
-  const offAxisOk = Math.abs(offAxis) <= POSE_MODE.offAxisMaxDeg;
-  return { dPitch, dYaw, onTarget, offAxisOk, inRange: onTarget && offAxisOk };
+  if (!pose.axis) {
+    return { dPitch, dYaw, axisDeg: NaN, offAxisDeg: NaN, onTarget: false, offAxisOk: false, inRange: false };
+  }
+  const axisDeg = pose.sign * (pose.axis === "pitch" ? dPitch : dYaw);
+  const offAxisDeg = pose.axis === "pitch" ? dYaw : dPitch;
+  const onTarget = axisDeg >= pose.rangeMinDeg && axisDeg <= pose.rangeMaxDeg;
+  const offAxisOk = Math.abs(offAxisDeg) <= POSE_MODE.offAxisMaxDeg;
+  return { dPitch, dYaw, axisDeg, offAxisDeg, onTarget, offAxisOk, inRange: onTarget && offAxisOk };
+}
+
+// Pose satu frame dari matriks kepala. null jika tidak bisa dihitung
+// (tidak ada posisi netral atau matriks).
+export function framePose(pose: PoseSetting, matrix: number[]): PoseCheck | null {
+  if (!Number.isFinite(pose.refPitchDeg) || !Number.isFinite(pose.refYawDeg)) return null;
+  const p = headPitchDeg(matrix);
+  const y = headYawDeg(matrix);
+  if (!Number.isFinite(p) || !Number.isFinite(y)) return null;
+  return checkPose(pose, p, y);
+}
+
+function median(values: number[]): number {
+  if (values.length === 0) return NaN;
+  const s = [...values].sort((a, b) => a - b);
+  const mid = s.length >> 1;
+  return s.length % 2 ? s[mid] : (s[mid - 1] + s[mid]) / 2;
+}
+
+// Ringkasan pose satu sesi mode pose (frame aturan A): sudut aktual (median)
+// dan persentase frame di dalam rentang.
+export type PoseSessionSummary = PoseCheck & { n: number; inRangePct: number };
+
+export function poseSessionSummary(rows: LogRow[], pose: PoseSetting): PoseSessionSummary | null {
+  if (!pose.axis) return null;
+  const checks = rows
+    .filter((r) => r.phase === "fixation" && r.frame.faceValid)
+    .map((r) => framePose(pose, r.frame.facialTransformationMatrix))
+    .filter((c): c is PoseCheck => c !== null);
+  if (checks.length === 0) return null;
+  const summary = checkPose(
+    pose,
+    pose.refPitchDeg + median(checks.map((c) => c.dPitch)),
+    pose.refYawDeg + median(checks.map((c) => c.dYaw))
+  );
+  return {
+    ...summary,
+    n: checks.length,
+    inRangePct: (100 * checks.filter((c) => c.inRange).length) / checks.length,
+  };
+}
+
+// Peringatan selama sesi: kepala keluar rentang lebih lama dari warnAfterMs.
+// Frame tanpa wajah valid tidak mengubah status.
+export class PoseRangeMonitor {
+  private outSince = NaN;
+  private readonly warnAfterMs: number;
+
+  constructor(warnAfterMs: number) {
+    this.warnAfterMs = warnAfterMs;
+  }
+
+  reset(): void {
+    this.outSince = NaN;
+  }
+
+  // true = tampilkan peringatan.
+  update(t: number, check: PoseCheck | null): boolean {
+    if (!check) return Number.isFinite(this.outSince) && t - this.outSince >= this.warnAfterMs;
+    if (check.inRange) {
+      this.outSince = NaN;
+      return false;
+    }
+    if (!Number.isFinite(this.outSince)) this.outSince = t;
+    return t - this.outSince >= this.warnAfterMs;
+  }
 }
 
 // Posisi netral peserta, dari kalibrasi netral terakhir (sessionStorage tab ini).

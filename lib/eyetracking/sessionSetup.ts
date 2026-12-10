@@ -18,7 +18,8 @@ export type SavedSessionSetup = {
   trackHeight?: number;
   trackFrameRate?: number;
   screenWidthCm: number;
-  viewingDistanceConditionCm: number;
+  // "45-60" (rentang); data lama berisi angka kondisi 45/55/65.
+  viewingDistanceConditionCm: string | number;
   viewingDistanceCm: number;
   // Kondisi pose kalibrasi (tidak ada di data lama = "netral").
   poseCondition?: string;

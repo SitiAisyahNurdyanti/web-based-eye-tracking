@@ -8,6 +8,7 @@ import Link from "next/link";
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 
 import WebcamFaceLandmarker from "@/components/WebcamFaceLandmarker";
+import { useFaceValidLog } from "@/hooks/useFaceValidLog";
 import { exitFullscreen } from "@/hooks/useFullscreenGuard";
 import {
   DEFAULT_GAZE_MODEL,
@@ -27,6 +28,7 @@ import { OneEuroFilter2D } from "@/lib/gaze/oneEuro";
 import { GazeSmoother, regionOf, sameRegion, type Region } from "@/lib/gaze/region";
 import { predictGaze } from "@/lib/gaze/models";
 import { parseTrainingSet, readTrainingRaw, trainGazeModel } from "@/lib/gaze/training";
+import { liveLog } from "@/lib/liveLog";
 
 type GazeRegionDemoProps = {
   calSessionId: string;
@@ -70,7 +72,10 @@ export default function GazeRegionDemo({
   // Titik tebakan memakai One Euro filter; region tetap median 500 ms agar tidak berkedip.
   const [euro] = useState(() => new OneEuroFilter2D(GAZE_FILTER));
 
+  useFaceValidLog("demo", faceIsValid, running);
+
   const stop = useCallback(() => {
+    if (runningRef.current) liveLog("demo", "demo selesai");
     runningRef.current = false;
     regionRef.current = null;
     setRegion(null);
@@ -102,6 +107,7 @@ export default function GazeRegionDemo({
 
       const setActive = (next: Region | null) => {
         if (!sameRegion(regionRef.current, next)) {
+          liveLog("demo", next ? `region kolom ${next.col + 1}, baris ${next.row + 1}` : "region hilang (wajah tidak terdeteksi)");
           regionRef.current = next;
           setRegion(next);
         }
@@ -150,6 +156,7 @@ export default function GazeRegionDemo({
     setRegion(null);
     runningRef.current = true;
     setRunning(true);
+    liveLog("demo", `demo mulai · model ${modelKind} · ${model.nTrain} frame latih`);
   };
 
   const { cols, rows } = GAZE_REGION;

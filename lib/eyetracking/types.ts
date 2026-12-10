@@ -63,7 +63,7 @@ export type CalibrationLayout = {
 export type SetupPrefill = {
   participantId?: string;
   screenWidthCm?: string;
-  viewingDistanceConditionCm?: string; // kondisi jarak: 45/55/65
+  viewingDistanceConditionCm?: string; // kondisi jarak (tidak dipakai lagi; satu rentang)
   viewingDistanceCm?: string;          // jarak aktual hasil ukur
   pairedSessionId?: string;
 };
@@ -134,7 +134,7 @@ export type SessionInfo = {
   screenH: number;
   devicePixelRatio: number;
   screenWidthCm: number;     // lebar fisik area layar
-  viewingDistanceConditionCm: number; // kondisi jarak: 45/55/65
+  viewingDistanceConditionCm: string; // kondisi jarak: rentang, mis. "45-60"
   viewingDistanceCm: number; // jarak aktual mata ke layar (dipakai untuk derajat)
   camera: CameraSessionInfo;
   // Pose kepala yang diminta (netral, atau mode pose relatif terhadap netral).

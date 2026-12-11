@@ -215,8 +215,9 @@ Tampilan ini hanya untuk umpan balik ke pengguna. **CSV penelitian tidak berubah
 
 1. Setelah kalibrasi selesai, fitur dan target frame latih (fase `fixation` +
    `face_valid`, aturan A) disimpan di `sessionStorage` tab tersebut.
-2. Setelah test grid selesai, model **Ridge linear** (degree 1, alpha 10, sama
-   dengan `gaze-model/models/pilot_params.json` yang dikunci 15 November 2026)
+2. Setelah test grid selesai, model terpilih (default **SVR** sejak pilot study 2;
+   Ridge/MLP bisa dipilih, parameter sama dengan
+   `gaze-model/models/pilot_params.json` yang dikunci 15 November 2026)
    dilatih di browser. Lalu ditampilkan:
    - peta tebakan per titik test dalam bentuk region (benar = tebakan di dalam
      kotak seukuran 1 region yang berpusat di target), dan
@@ -233,18 +234,48 @@ pilot (notebook bagian 12).
 ## Tugas LMS (eye tracking saat navigasi)
 
 Alur: kalibrasi → test grid → unduh data → tombol **Mulai Tugas LMS**
-(`/lms?cal=<id kalibrasi>&pid=P01&model=ridge|svr|mlp`). Harus di tab yang sama,
+(`/lms?cal=<id kalibrasi>&pid=P01&model=svr`). Model LMS **selalu SVR**
+(`LMS_GAZE_MODEL`, dipilih dari pilot study 2: error vs Tobii terkecil di pose
+netral), apa pun model yang dipilih di halaman test. Harus di tab yang sama,
 karena model dilatih dari data kalibrasi di `sessionStorage`. Tambah `&debug=1`
 untuk melihat garis AOI (jangan dipakai saat ambil data).
 
-Tugas peserta: Dashboard → Courses → Course A → Konten 4 → **Mark as done**
-(akhir sesi). Layar penuh wajib; kamera & log tidak restart saat pindah halaman
+Daftar tugas dibacakan operator (tidak tampil di layar), sesi mulai di Dashboard:
+
+1. Buka **Jadwal**, cari kapan kuis Interaksi Manusia dan Komputer (IMK).
+2. Buka **Courses → IMK → Konten 4**, **baca** materinya, **jawab pertanyaan**
+   pilihan ganda di bawahnya, lalu **Unduh materi** (tombol aktif setelah
+   jawaban benar; unduhan pura-pura: hanya tanda "berhasil diunduh" + event
+   `download`).
+3. Buka **Tugas**, cari tugas IMK yang belum dikumpulkan, lalu klik
+   **Kumpulkan** (akhir sesi).
+
+Konten LMS memakai mata kuliah asli (masukan dosen, 11 Des 2026), diadaptasi
+dari bahan kuliah: A = IMK (target), B = Algoritma dan Pemrograman,
+C = Kalkulus 1, D = PPL 1, E = Telematika, F = RPL. Huruf A–F tetap dipakai
+sebagai id AOI. Konten 4 = "Arsitektur Informasi dan Prototyping" (3 paragraf
+ringkasan + diagram low- vs high-fidelity buatan sendiri). Di bawahnya ada
+pertanyaan "Manakah contoh prototipe low-fidelity?" dengan 3 pilihan berjajar
+(jawaban benar = b, "Sketsa di kertas"). Pilihan ganda dipakai (klik, bukan
+ketik) supaya kepala tidak menunduk ke keyboard. Salah boleh coba lagi; setiap
+jawaban dicatat sebagai event `quiz_answer`
+(`<pilihan>:<benar|salah>:percobaan_<n>`), dan jawaban percobaan pertama
+dipakai sebagai tanda peserta membaca.
+
+Layar penuh wajib; kamera & log tidak restart saat pindah halaman
 (`app/lms/layout.tsx`).
+
+Layar selesai LMS punya tombol **Kembali ke kalibrasi** (nonaktif sampai
+"Unduh data" diklik). Tombol ini membuka `/calibration-13?pid=<ID>` di tab yang
+sama (tanpa reload, log aktivitas tetap ada) dengan ID peserta terisi otomatis,
+untuk lanjut ke fase rotasi. Jarak duduk tetap diisi ulang.
 
 AOI ditandai `data-aoi` di halaman (id di `lib/lms/config.ts`):
 `global.sidebar`, `dash.summary`, `dash.tasks`, `courses.card_a..f`,
 `course.info`, `course.item_1..6`, `content.title`, `content.para_1`,
-`content.image`, `content.para_2`, `content.para_3`, `content.done`.
+`content.image`, `content.para_2`, `content.para_3`, `content.quiz`,
+`content.quiz_a..c`, `content.download`,
+`schedule.item_a..f`, `tasks.item_<id>` (mis. `tasks.item_a3` = target).
 Tatapan di luar AOI = `none`.
 
 File yang diunduh di akhir sesi:
@@ -252,7 +283,7 @@ File yang diunduh di akhir sesi:
 | File | Isi |
 |---|---|
 | `lms_gaze_*.csv` | per frame: waktu (epoch ms), halaman, fitur mata, pose kepala, tebakan gaze (0–1 dan px, sebelum/sesudah One Euro), scroll, AOI, posisi mouse, status layar penuh |
-| `lms_events_*.csv` | mulai tugas, masuk halaman, klik (termasuk klik di bagian yang tidak bisa diklik), akhir scroll, keluar layar penuh, pindah tab, Mark as done |
+| `lms_events_*.csv` | mulai tugas, masuk halaman, klik (termasuk klik di bagian yang tidak bisa diklik), akhir scroll, keluar layar penuh, pindah tab, jawaban pertanyaan (`quiz_answer`), unduh materi (`download`), Kumpulkan (`task_done`) |
 | `lms_aoi_*.csv` | kotak AOI per halaman dalam koordinat dokumen (sidebar: koordinat layar, `fixed_on_screen=1`) |
 | `lms_meta_*.json` | peserta, ID kalibrasi, model, ukuran layar, waktu mulai/selesai |
 

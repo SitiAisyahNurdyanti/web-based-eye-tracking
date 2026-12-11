@@ -1,22 +1,23 @@
-// Halaman Courses: 6 kartu seragam (grid 3x2) yang hanya beda judul.
-// Course A di kanan bawah dan satu-satunya yang bisa diklik.
+// Halaman Courses: 6 kartu seragam (grid 3x2) yang hanya beda nama mata kuliah.
+// Course A (IMK) di kanan bawah dan satu-satunya yang bisa diklik.
 // AOI: courses.card_a ... courses.card_f.
 import Link from "next/link";
 
 import { CARD, CourseIllustration, Pill, ProgressBar } from "@/components/lms/LmsUi";
-import { COURSE_ORDER, LMS_ROUTES, TARGET_COURSE, courseCardAoi } from "@/lib/lms/config";
+import { COURSES, COURSE_ORDER, LMS_ROUTES, TARGET_COURSE, courseCardAoi } from "@/lib/lms/config";
 
 function CardBody({ letter }: { letter: string }) {
+  const c = COURSES[letter];
   return (
     <>
       <div className="h-[120px] overflow-hidden rounded-[14px]">
         <CourseIllustration />
       </div>
       <div>
-        <Pill>Lorem</Pill>
+        <Pill>{c.semester}</Pill>
       </div>
-      <div className="text-lg font-bold">Course {letter}</div>
-      <div className="text-sm text-[#5E5A72]">Lorem ipsum dolor sit amet, consectetur.</div>
+      <div className="text-lg font-bold">{c.name}</div>
+      <div className="text-sm text-[#5E5A72]">{c.desc}</div>
       <ProgressBar pct={0} />
     </>
   );
@@ -27,7 +28,7 @@ export default function LmsCoursesPage() {
     <>
       <div>
         <h1 className="mb-1.5 text-3xl font-bold">Courses</h1>
-        <p className="text-[15px] text-[#5E5A72]">Pilih kursus. Lorem ipsum dolor sit amet, consectetur adipiscing elit.</p>
+        <p className="text-[15px] text-[#5E5A72]">Pilih kursus yang ingin kamu buka.</p>
       </div>
       <section className="grid grid-cols-3 gap-[72px]">
         {COURSE_ORDER.map((letter) => {

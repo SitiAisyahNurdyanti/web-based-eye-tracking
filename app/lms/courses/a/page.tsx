@@ -1,4 +1,4 @@
-// Halaman Course A: course.info (banner + deskripsi + progress) dan 6 konten
+// Halaman Course A (IMK): course.info (banner + deskripsi + progress) dan 6 konten
 // bernomor (grid 3x2, bukan list vertikal karena error vertikal webcam lebih
 // besar). Hanya Konten 4 yang bisa diklik. AOI: course.item_1 ... course.item_6.
 import Link from "next/link";
@@ -6,6 +6,8 @@ import Link from "next/link";
 import { CARD, CourseIllustration, Pill, ProgressBar } from "@/components/lms/LmsUi";
 import {
   COMPLETED_ITEMS,
+  COURSES,
+  COURSE_ITEM_TITLES,
   COURSE_ITEMS,
   LMS_AOI,
   LMS_ROUTES,
@@ -27,8 +29,10 @@ function ItemBody({ n }: { n: number }) {
         </div>
         <Pill tone={done ? "indigo" : "amber"}>{done ? "Selesai" : "Belum"}</Pill>
       </div>
-      <div className="text-lg font-bold">Konten {n} · Lorem ipsum</div>
-      <div className="text-sm text-[#5E5A72]">Lorem ipsum dolor sit amet · 10 menit</div>
+      <div className="text-lg font-bold">
+        Konten {n} · {COURSE_ITEM_TITLES[n]}
+      </div>
+      <div className="text-sm text-[#5E5A72]">Bacaan · 10 menit</div>
     </>
   );
 }
@@ -42,11 +46,11 @@ export default function LmsCourseAPage() {
           <CourseIllustration />
         </div>
         <div className="flex min-w-[320px] flex-1 flex-col gap-2.5">
-          <div className="text-[13px] text-[#5E5A72]">Courses / Course A</div>
-          <h1 className="text-3xl font-bold">Course A</h1>
+          <div className="text-[13px] text-[#5E5A72]">Courses / {COURSES.A.name}</div>
+          <h1 className="text-3xl font-bold">{COURSES.A.name}</h1>
           <p className="text-[15px] leading-relaxed text-[#5E5A72]">
-            Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod tempor incididunt ut labore et
-            dolore magna aliqua.
+            Mata kuliah {COURSES.A.semester}. Membahas prinsip desain interaksi, user research, arsitektur
+            informasi, dan prototyping.
           </p>
           <div className="flex items-center gap-3 text-[13px] text-[#4A4560]">
             <div className="max-w-[360px] flex-1">

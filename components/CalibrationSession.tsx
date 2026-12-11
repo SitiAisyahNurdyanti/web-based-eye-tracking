@@ -23,6 +23,7 @@ import {
   MIN_VALID_FIXATION_SAMPLES,
   DEFAULT_CAPTURE,
   DEFAULT_GAZE_MODEL,
+  LMS_GAZE_MODEL,
   DRIFT,
   FIXATION,
   GAZE_FILTER,
@@ -935,12 +936,12 @@ export default function CalibrationSession({ layout, prefill }: CalibrationSessi
     window.setTimeout(() => {
       try {
         const bundle = buildModelBundle(set, session);
-        if (bundle) {
-          downloadText(
-            JSON.stringify(bundle),
-            `model_${session.layoutId}_${session.sessionId}.json`,
-            "application/json"
-          );
+        const json = bundle ? JSON.stringify(bundle) : "";
+        if (json) {
+          downloadText(json, `model_${session.layoutId}_${session.sessionId}.json`, "application/json");
+          liveLog(logScope, `model JSON diunduh (${(json.length / 1024).toFixed(0)} KB, ${set.X.length} frame latih)`);
+        } else if (bundle) {
+          setExportError("Model kosong, tidak diunduh.");
         } else {
           setExportError("Frame kalibrasi valid terlalu sedikit untuk melatih model.");
         }
@@ -1355,7 +1356,7 @@ export default function CalibrationSession({ layout, prefill }: CalibrationSessi
           )}
           {isTest && demoHref && (
             <LmsTaskLink
-              href={`${demoHref.replace("/gaze-demo?", "/lms?")}&model=${gazeModelKind}`}
+              href={`${demoHref.replace("/gaze-demo?", "/lms?")}&model=${LMS_GAZE_MODEL}`}
               ready={downloaded && (!driftCheck || driftDownloaded)}
             />
           )}

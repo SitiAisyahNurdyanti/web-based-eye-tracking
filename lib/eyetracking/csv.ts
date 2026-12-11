@@ -468,6 +468,8 @@ export function downloadText(text: string, filename: string, mimeType: string): 
   document.body.appendChild(link);
   link.click();
   document.body.removeChild(link);
-  // Beri waktu browser memulai unduhan sebelum URL dilepas.
-  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  // Beri waktu browser menyelesaikan unduhan sebelum URL dilepas. 1 detik
+  // terlalu singkat bila browser menanyakan lokasi simpan (file jadi 0 byte,
+  // terjadi pada model_*.json uji coba 10 Des 2026).
+  window.setTimeout(() => URL.revokeObjectURL(url), 120_000);
 }

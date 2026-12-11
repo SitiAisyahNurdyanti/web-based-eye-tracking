@@ -288,8 +288,14 @@ export const GAZE_MODELS = {
 
 export const GAZE_MODEL_KINDS: GazeModelKind[] = ["ridge", "svr", "mlp"];
 
-// Model yang dipilih pertama kali (ukuran region 4x2 dipilih dengan Ridge).
-export const DEFAULT_GAZE_MODEL: GazeModelKind = "ridge";
+// Model yang dipilih pertama kali. Pilot study 2 (pose netral, n = 8): SVR
+// error vs Tobii terkecil dan paling konsisten (2,38° vs Ridge 2,50°, MLP 3,09°).
+// (Ukuran region 4x2 dulu dipilih dengan Ridge.)
+export const DEFAULT_GAZE_MODEL: GazeModelKind = "svr";
+
+// Model untuk tugas LMS: selalu SVR (keputusan dari pilot study 2), tidak
+// mengikuti model yang sedang dipilih di halaman test.
+export const LMS_GAZE_MODEL: GazeModelKind = "svr";
 
 // ONE EURO FILTER pada titik tebakan (lib/gaze/oneEuro.ts)
 // Setelan (1 Hz; beta 1) dipilih dari 2 setelan yang diuji offline: pada pilot

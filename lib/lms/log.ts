@@ -8,7 +8,7 @@
 // Pengecualian: AOI sticky (fixed_on_screen = 1, mis. sidebar) dicatat dalam
 // koordinat layar dan tidak dikurangi scroll.
 
-import { AOI_NONE } from "./config";
+import { AOI_NONE, AOI_OFFSCREEN } from "./config";
 
 export type GazeLogRow = {
   timestamp: number;
@@ -46,6 +46,8 @@ export type LmsEventType =
   | "fullscreen_enter"
   | "tab_hidden"
   | "tab_visible"
+  | "download"
+  | "quiz_answer"
   | "task_done";
 
 export type LmsEvent = {
@@ -104,7 +106,9 @@ const toCsv = (rows: Cell[][]) => rows.map((r) => r.map(fmt).join(",")).join("\n
 
 // AOI di bawah titik (px viewport). Elemen [data-aoi] tidak boleh tumpang tindih,
 // jadi kotak pertama yang memuat titik langsung dipakai.
+// Titik di luar viewport = "offscreen" (dipisah dari "none" = di layar, di luar AOI).
 export function aoiAt(els: readonly Element[], x: number, y: number): string {
+  if (!(x >= 0 && x <= window.innerWidth && y >= 0 && y <= window.innerHeight)) return AOI_OFFSCREEN;
   for (const el of els) {
     const r = el.getBoundingClientRect();
     if (x >= r.left && x <= r.right && y >= r.top && y <= r.bottom) {

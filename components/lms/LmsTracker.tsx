@@ -6,7 +6,8 @@
 // Alur: kalibrasi -> test grid -> "Mulai Tugas LMS" (URL: /lms?cal=..&pid=..&model=..)
 //   1. Layar persiapan: cek wajah, model dilatih dari data kalibrasi tab ini.
 //   2. Mulai tugas: layar penuh, halaman LMS tampil, setiap frame dicatat.
-//   3. Tombol "Mark as done" di Konten 4 mengakhiri sesi -> unduh CSV.
+//   3. Peserta menjalankan daftar tugas (dibacakan operator): Jadwal -> Course A (IMK)
+//      -> unduh materi Konten 4 -> Tugas -> Kumpulkan (akhir sesi) -> unduh CSV.
 
 import Link from "next/link";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
@@ -26,7 +27,7 @@ import WebcamFaceLandmarker from "@/components/WebcamFaceLandmarker";
 import { useFaceValidLog } from "@/hooks/useFaceValidLog";
 import { exitFullscreen } from "@/hooks/useFullscreenGuard";
 import {
-  DEFAULT_GAZE_MODEL,
+  LMS_GAZE_MODEL,
   GAZE_FILTER,
   GAZE_MODELS,
   VIDEO_RESOLUTIONS,
@@ -41,7 +42,7 @@ import { isGazeModelKind, predictGaze } from "@/lib/gaze/models";
 import { OneEuroFilter2D } from "@/lib/gaze/oneEuro";
 import { parseTrainingSet, readTrainingRaw, trainGazeModel } from "@/lib/gaze/training";
 import { liveLog } from "@/lib/liveLog";
-import { AOI_NONE, LMS_AOI, LMS_ROUTES, LMS_TASK_TEXT } from "@/lib/lms/config";
+import { AOI_NONE, LMS_ROUTES, LMS_TASK_STEPS, LMS_TASK_TEXT } from "@/lib/lms/config";
 import {
   aoiAt,
   buildAoiCsv,
@@ -57,8 +58,14 @@ import {
 
 type Stage = "setup" | "running" | "done";
 
-type LmsContextValue = { running: boolean; finish: () => void };
-const LmsContext = createContext<LmsContextValue>({ running: false, finish: () => {} });
+type LmsContextValue = {
+  running: boolean;
+  // Catat aksi halaman (mis. unduh materi) sebagai event.
+  logAction: (type: "download" | "quiz_answer", detail: string, aoi: string) => void;
+  // Akhiri sesi (tombol Kumpulkan pada tugas target).
+  finish: (detail: string, aoi: string) => void;
+};
+const LmsContext = createContext<LmsContextValue>({ running: false, logAction: () => {}, finish: () => {} });
 export const useLms = () => useContext(LmsContext);
 
 const noSubscribe = () => () => {};
@@ -79,7 +86,8 @@ export default function LmsTracker({ children }: { children: ReactNode }) {
     return {
       cal: searchParams.get("cal") ?? "",
       pid: searchParams.get("pid") ?? "",
-      model: isGazeModelKind(model) ? model : DEFAULT_GAZE_MODEL,
+      // Tanpa ?model= yang valid -> model LMS (SVR, hasil pilot study 2).
+      model: isGazeModelKind(model) ? model : LMS_GAZE_MODEL,
       // debug=1: tampilkan garis AOI (hanya untuk mengecek layout).
       debug: searchParams.get("debug") === "1",
     };
@@ -164,13 +172,26 @@ export default function LmsTracker({ children }: { children: ReactNode }) {
   );
 
   // Ambil ulang daftar AOI + catat posisinya (setelah halaman selesai digambar).
+  // Beberapa pemicu di saat yang sama (mis. page_enter + resize saat mulai)
+  // digabung jadi satu pengambilan; posisi yang sama persis dengan catatan
+  // terakhir halaman ini tidak dicatat ulang (mencegah baris AOI ganda).
+  const refreshPendingRef = useRef(false);
   const refreshAois = useCallback(() => {
+    if (refreshPendingRef.current) return;
+    refreshPendingRef.current = true;
     requestAnimationFrame(() =>
       requestAnimationFrame(() => {
+        refreshPendingRef.current = false;
         if (!runningRef.current) return;
         const els = Array.from(document.querySelectorAll(AOI_SELECTOR));
         aoiElsRef.current = els;
-        rectsRef.current.push(...snapshotAoiRects(els, pathRef.current, epochNow()));
+        const snap = snapshotAoiRects(els, pathRef.current, epochNow());
+        const key = (rows: AoiRectRow[]) =>
+          rows.map((r) => [r.aoi, r.left, r.top, r.width, r.height, r.viewportW, r.viewportH, r.docH].join(",")).join(";");
+        const prev = rectsRef.current.filter((r) => r.page === pathRef.current);
+        const lastTs = prev.length ? prev[prev.length - 1].timestamp : NaN;
+        if (prev.length && key(prev.filter((r) => r.timestamp === lastTs)) === key(snap)) return;
+        rectsRef.current.push(...snap);
       })
     );
   }, []);
@@ -334,9 +355,14 @@ export default function LmsTracker({ children }: { children: ReactNode }) {
     setStage("running");
   };
 
-  const finish = useCallback(() => {
+  const logAction = useCallback(
+    (type: "download" | "quiz_answer", detail: string, aoi: string) => logEvent(type, detail, aoi),
+    [logEvent]
+  );
+
+  const finish = useCallback((detail: string, aoi: string) => {
     if (!runningRef.current) return;
-    logEvent("task_done", "mark_as_done", LMS_AOI.contentDone);
+    logEvent("task_done", detail, aoi);
     runningRef.current = false;
     const meta = metaRef.current;
     if (meta) {
@@ -353,7 +379,7 @@ export default function LmsTracker({ children }: { children: ReactNode }) {
     exitFullscreen();
   }, [logEvent]);
 
-  const ctx = useMemo(() => ({ running: stage === "running", finish }), [stage, finish]);
+  const ctx = useMemo(() => ({ running: stage === "running", logAction, finish }), [stage, logAction, finish]);
 
   return (
     <LmsContext.Provider value={ctx}>
@@ -456,8 +482,12 @@ function SetupCard(p: SetupCardProps) {
         ) : (
           <>
             <div className="mb-4 rounded-lg bg-gray-50 p-3 text-left text-sm text-gray-700">
-              <p className="mb-1 font-semibold">Instruksi untuk peserta:</p>
-              <p>{LMS_TASK_TEXT}</p>
+              <p className="mb-1 font-semibold">Bacakan ke peserta (tidak tampil saat tugas):</p>
+              <ol className="list-decimal space-y-0.5 pl-5">
+                {LMS_TASK_STEPS.map((t) => (
+                  <li key={t}>{t}</li>
+                ))}
+              </ol>
             </div>
             <p className="mb-4 text-xs text-gray-500">
               Kalibrasi {p.calSessionId}
@@ -501,6 +531,9 @@ function DoneCard({ meta, gaze, events, rects }: DoneCardProps) {
   const validPct = gaze.length ? (100 * gaze.filter((r) => r.faceValid).length) / gaze.length : 0;
   const pages = events.filter((e) => e.type === "page_enter").map((e) => e.page);
   const base = `${meta.lmsSessionId}${meta.participantId ? `_${meta.participantId}` : ""}`;
+  const backHref = meta.participantId
+    ? `/calibration-13?${new URLSearchParams({ pid: meta.participantId })}`
+    : "/calibration-13";
 
   const downloadAll = () => {
     downloadCsv(buildGazeCsv(gaze, meta, FEATURE_NAMES), `lms_gaze_${base}.csv`);
@@ -541,6 +574,32 @@ function DoneCard({ meta, gaze, events, rects }: DoneCardProps) {
           {downloaded
             ? "Jika ada file yang tidak terunduh, izinkan unduhan ganda di browser lalu klik lagi."
             : "Data hilang jika tab ditutup sebelum diunduh."}
+        </p>
+        {/* Kembali ke kalibrasi untuk fase rotasi. Aktif setelah Unduh diklik
+            (website tidak bisa memastikan file tersimpan; operator cek 4 file).
+            Pakai Link (tanpa reload) supaya log aktivitas di memori tab tetap ada.
+            ID peserta ikut terbawa lewat ?pid=. */}
+        {downloaded ? (
+          <Link
+            href={backHref}
+            onClick={() => liveLog("lms", "kembali ke kalibrasi (fase rotasi)")}
+            className="mt-5 block w-full rounded-lg border border-blue-600 px-6 py-3 text-center font-medium text-blue-700 hover:bg-blue-50"
+          >
+            Kembali ke kalibrasi
+          </Link>
+        ) : (
+          <button
+            type="button"
+            disabled
+            className="mt-5 w-full cursor-not-allowed rounded-lg border border-gray-300 px-6 py-3 font-medium text-gray-400"
+          >
+            Kembali ke kalibrasi
+          </button>
+        )}
+        <p className="mt-2 text-center text-xs text-gray-500">
+          {downloaded
+            ? "Pastikan 4 file LMS sudah ada di folder Downloads sebelum kembali."
+            : "Unduh data dulu untuk mengaktifkan tombol ini."}
         </p>
       </div>
     </div>

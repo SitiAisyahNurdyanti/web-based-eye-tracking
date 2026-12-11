@@ -1,7 +1,7 @@
 "use client";
 
 // Sidebar LMS: satu AOI, selalu tampil (sticky, tanpa tombol hide).
-// Yang bisa diklik hanya Dashboard & Courses; menu lain sengaja mati.
+// Yang bisa diklik: Dashboard, Courses, Tugas, Jadwal; Pengaturan sengaja mati.
 
 import Link from "next/link";
 import { usePathname } from "next/navigation";
@@ -94,8 +94,8 @@ export default function LmsSidebar() {
       </div>
       {navLink(LMS_ROUTES.dashboard, "Dashboard", ICONS.dashboard, pathname === LMS_ROUTES.dashboard)}
       {navLink(LMS_ROUTES.courses, "Courses", ICONS.courses, onCourses)}
-      {deadItem("Tugas", ICONS.tasks)}
-      {deadItem("Jadwal", ICONS.schedule)}
+      {navLink(LMS_ROUTES.tasks, "Tugas", ICONS.tasks, pathname === LMS_ROUTES.tasks)}
+      {navLink(LMS_ROUTES.schedule, "Jadwal", ICONS.schedule, pathname === LMS_ROUTES.schedule)}
       {deadItem("Pengaturan", ICONS.settings)}
       <div className="mt-auto flex items-center gap-3 border-t border-[#E9E7F0] px-3.5 pb-1 pt-4">
         <div className="h-10 w-10 shrink-0 rounded-full bg-[#F18701]" />

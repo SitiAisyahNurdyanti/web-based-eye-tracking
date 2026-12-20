@@ -1,313 +1,161 @@
 """
-Perhitungan dashboard: memuat CSV website + ekspor TSV Tobii Pro Lab,
-menyinkronkan waktu, lalu menghitung error webcam terhadap Tobii dan target.
+Pemuat data dan statistik untuk dashboard.
 
-Logikanya sama dengan notebook `analisis_webcam_vs_tobii.ipynb`:
-- Tobii diinterpolasi linear ke timestamp setiap frame webcam (celah maks. 70 ms).
-- Time offset dicari dengan cross-correlation (model dilatih ulang dengan
-  parameter terkunci untuk memprediksi semua frame test grid).
-- Frame yang dinilai = frame di CSV test-evaluation (>= 500 ms setelah titik
-  muncul, wajah valid).
+Dashboard TIDAK menghitung ulang dari CSV mentah. Semua angka dibaca dari hasil
+ekspor notebook `Analisis_Konfigurasi_Kamera_Azmi.ipynb` (bagian 15), sehingga
+angka di dashboard selalu sama dengan notebook dan laporan skripsi.
+
+Uji yang dihitung langsung di sini (untuk metrik yang dipilih pengguna) memakai
+cara yang sama dengan notebook: Friedman + Kendall's W, Wilcoxon signed-rank +
+koreksi Holm + rank-biserial r, dan bootstrap 5000x untuk CI 95%.
 """
 from __future__ import annotations
 
-import sys
-import warnings
+import json
+import os
+from itertools import combinations
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
+from scipy import stats
 
 HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE / "engine"))
-import gaze_pipeline as gp  # noqa: E402  (salinan dari folder gaze-model)
 
-MODELS = ["ridge", "svr", "mlp"]
-MODEL_LABEL = {"ridge": "Ridge", "svr": "SVR", "mlp": "MLP"}
-PARAMS = gp.load_params(HERE / "engine" / "pilot_params.json")
-MAX_GAP_MS = 70.0
-LAGS_MS = np.arange(-500, 501, 10)
+# Folder hasil notebook. Urutan pencarian: env var -> dashboard/data -> folder skripsi.
+DEFAULT_DIRS = [
+    os.environ.get("EYE_DASHBOARD_DATA", ""),
+    str(HERE / "data"),
+    r"D:\documen azmi\Folder Aifa\skripsi\data\hasil analisis konfigurasi kamera",
+]
+REQUIRED = ["dashboard_sesi.csv", "dashboard_manifest.json"]
 
+# ------------------------------------------------------------------ konfigurasi
+KODE = ["K1", "K2", "K3", "K4", "K5", "K6"]
+KAMERA = ["Laptop", "Brio 100", "Brio 4K"]
+RESOLUSI = ["720p", "1080p"]
+KONFIG = [f"{k} {r}" for k in KAMERA for r in RESOLUSI]
+KODE_OF = dict(zip(KONFIG, KODE))
+KONFIG_OF = dict(zip(KODE, KONFIG))
+LABEL = {k: f"{KODE_OF[k]} · {k}" for k in KONFIG}
 
-# ------------------------------------------------------------------ Tobii
-def _parse_start(date_str, time_str):
-    # Pro Lab menulis tanggal sesuai setelan Windows.
-    for fmt in ("%m/%d/%Y %H:%M:%S.%f", "%d/%m/%Y %H:%M:%S.%f", "%Y-%m-%d %H:%M:%S.%f"):
-        try:
-            return pd.to_datetime(f"{date_str} {time_str}", format=fmt)
-        except ValueError:
-            continue
-    raise ValueError(f"Format tanggal tidak dikenal: {date_str} {time_str}")
+# Warna = identitas kamera (3 slot pertama palet kategorikal, lolos uji CVD semua pasangan).
+# 1080p = warna penuh, 720p = warna yang sama dengan arsiran (tekstur), jadi resolusi
+# tidak dibedakan oleh warna saja.
+CAM_COLOR = {"Laptop": "#00b894", "Brio 100": "#257de0", "Brio 4K": "#f47230"}
+RES_PATTERN = {"720p": "/", "1080p": ""}
 
-
-def load_tobii_tsv(path) -> tuple[dict, list]:
-    """Satu TSV bisa berisi beberapa rekaman. Return ({nama: df}, [meta])."""
-    raw = pd.read_csv(path, sep="\t", low_memory=False)
-    recs, meta = {}, []
-    for rec_name, d in raw.groupby("Recording name", sort=False):
-        start = _parse_start(d["Recording date UTC"].iloc[0], d["Recording start time UTC"].iloc[0])
-        start_ms = (start - pd.Timestamp("1970-01-01")).total_seconds() * 1000
-        duration_ms = float(d["Recording duration"].iloc[0])
-        ts = d["Recording timestamp"].astype(float)
-        unit = 1000.0 if ts.max() > 10 * duration_ms else 1.0  # mikrodetik atau milidetik
-        W = float(d["Recording resolution width"].iloc[0])
-        H = float(d["Recording resolution height"].iloc[0])
-
-        et = d[d["Sensor"] == "Eye Tracker"].copy()
-        et["epoch_ms"] = start_ms + et["Recording timestamp"].astype(float) / unit
-        et["gx"] = et["Gaze point X"] / W
-        et["gy"] = et["Gaze point Y"] / H
-        et["valid"] = et["gx"].notna() & et["gy"].notna()
-        z = et[["Eye position left Z (DACSmm)", "Eye position right Z (DACSmm)"]]
-        et["eye_dist_cm"] = z.mean(axis=1) / 10
-        et = et[["epoch_ms", "gx", "gy", "valid", "eye_dist_cm"]].sort_values("epoch_ms").reset_index(drop=True)
-        key = f"{Path(path).name} :: {rec_name}"
-        recs[key] = et
-
-        first = d.iloc[0]
-        meta.append({
-            "key": key, "tsv": Path(path).name, "recording": rec_name,
-            "participant_prolab": first["Participant name"],
-            "start_ms": start_ms, "end_ms": start_ms + duration_ms,
-            "duration_s": duration_ms / 1000,
-            "sampling_hz": 1000 / np.median(np.diff(et["epoch_ms"])) if len(et) > 1 else np.nan,
-            "valid_pct": 100 * et["valid"].mean(),
-            "tobii_val_accuracy_deg": first.get("Average validation accuracy (degrees)"),
-            "tobii_val_precision_rms_deg": first.get("Average validation precision RMS (degrees)"),
-        })
-    return recs, meta
+METRIK = {
+    "MAngE_deg": dict(nama="Mean Angular Error", satuan="°", singkat="MAngE (°)", nd=2, lebih_kecil=True,
+                      utama=True,
+                      arti="Rata-rata sudut antara arah pandang hasil webcam dan arah pandang Tobii. "
+                           "Tidak bergantung pada jarak duduk, jadi adil dibandingkan antarpeserta."),
+    "MEE_px": dict(nama="Mean Euclidean Error", satuan="px", singkat="MEE (px)", nd=1, lebih_kecil=True,
+                   arti="Rata-rata jarak lurus (piksel) titik prediksi ke titik Tobii di layar. "
+                        "Mudah dibayangkan, tetapi nilainya ikut dipengaruhi jarak duduk."),
+    "MAE_X_px": dict(nama="MAE horizontal", satuan="px", singkat="MAE X (px)", nd=1, lebih_kecil=True,
+                     arti="Rata-rata selisih mutlak arah kiri–kanan."),
+    "MAE_Y_px": dict(nama="MAE vertikal", satuan="px", singkat="MAE Y (px)", nd=1, lebih_kecil=True,
+                     arti="Rata-rata selisih mutlak arah atas–bawah."),
+    "RMSE_X_px": dict(nama="RMSE horizontal", satuan="px", singkat="RMSE X (px)", nd=1, lebih_kecil=True,
+                      arti="Seperti MAE X, tetapi error besar diberi bobot lebih (peka terhadap lonjakan)."),
+    "RMSE_Y_px": dict(nama="RMSE vertikal", satuan="px", singkat="RMSE Y (px)", nd=1, lebih_kecil=True,
+                      arti="Seperti MAE Y, tetapi error besar diberi bobot lebih (peka terhadap lonjakan)."),
+    "coverage_pct": dict(nama="Coverage", satuan="%", singkat="Coverage (%)", nd=1, lebih_kecil=False,
+                         arti="Persentase frame test yang wajahnya terdeteksi, jadi bisa diprediksi."),
+}
 
 
-def sample_tobii(tob, t_ms, max_gap=MAX_GAP_MS):
-    """Gaze Tobii pada waktu t_ms (interpolasi linear antara 2 sampel valid yang mengapit)."""
-    v = tob[tob["valid"]]
-    tt = v["epoch_ms"].to_numpy()
-    xx, yy, dd = v["gx"].to_numpy(), v["gy"].to_numpy(), v["eye_dist_cm"].to_numpy()
-    t_ms = np.asarray(t_ms, dtype=float)
-    if len(tt) < 2:
-        nan = np.full(t_ms.shape, np.nan)
-        return nan, nan, nan
-    i = np.searchsorted(tt, t_ms)
-    ok = (i > 0) & (i < len(tt))
-    i0, i1 = np.clip(i - 1, 0, len(tt) - 1), np.clip(i, 0, len(tt) - 1)
-    gap = tt[i1] - tt[i0]
-    ok &= gap <= max_gap
-    w = np.where(gap > 0, (t_ms - tt[i0]) / np.where(gap > 0, gap, 1), 0)
-    x = np.where(ok, xx[i0] + w * (xx[i1] - xx[i0]), np.nan)
-    y = np.where(ok, yy[i0] + w * (yy[i1] - yy[i0]), np.nan)
-    d = np.where(ok, dd[i0], np.nan)
-    return x, y, d
+def find_data_dir(user_dir: str | None = None) -> Path | None:
+    for d in [user_dir, *DEFAULT_DIRS]:
+        if d and all((Path(d) / f).exists() for f in REQUIRED):
+            return Path(d)
+    return None
 
 
-# ------------------------------------------------------------------ sesi website
-def _num(v):
-    try:
-        v = float(v)
-        return v if np.isfinite(v) else np.nan
-    except (TypeError, ValueError):
-        return np.nan
+def _csv(root: Path, name: str, **kw) -> pd.DataFrame:
+    p = root / name
+    return pd.read_csv(p, encoding="utf-8-sig", **kw) if p.exists() else pd.DataFrame()
 
 
-def discover_sessions(data_dir) -> pd.DataFrame:
-    """Cari semua sesi test grid (berdasarkan test-evaluation_*_ridge.csv) di folder & subfolder."""
-    data_dir = Path(data_dir)
-    csvs = list(data_dir.rglob("*.csv"))
+def load_all(root: Path) -> dict:
+    sesi = _csv(root, "dashboard_sesi.csv")
+    sesi["konfigurasi"] = pd.Categorical(sesi["konfigurasi"], KONFIG, ordered=True)
+    sesi["kamera"] = pd.Categorical(sesi["kamera"], KAMERA, ordered=True)
+    sesi["resolusi"] = pd.Categorical(sesi["resolusi"], RESOLUSI, ordered=True)
+    out = {
+        "manifest": json.loads((root / "dashboard_manifest.json").read_text(encoding="utf-8")),
+        "sesi": sesi,
+        "titik": _csv(root, "08_error_per_titik.csv"),
+        "pembersihan": _csv(root, "02_ringkasan_pembersihan.csv"),
+        "audit": _csv(root, "01_audit_file.csv"),
+        "akuisisi": _csv(root, "03_verifikasi_akuisisi.csv"),
+        "tobii": _csv(root, "04_tobii_rekaman.csv"),
+        "sinkron": _csv(root, "05_sinkronisasi.csv"),
+        "deskriptif": _csv(root, "07_deskriptif_semua_metrik.csv"),
+        "karakter": _csv(root, "07c_karakter_error.csv"),
+        "normalitas": _csv(root, "09_uji_normalitas.csv"),
+        "rm1_friedman": _csv(root, "10a_rm1_friedman.csv"),
+        "rm1_wilcoxon": _csv(root, "10b_rm1_wilcoxon.csv"),
+        "rm2": _csv(root, "11_rm2_resolusi.csv"),
+        "art": _csv(root, "12_art_anova.csv"),
+        "rmanova_log": _csv(root, "12b_rmanova_log.csv"),
+        "semua_metrik": _csv(root, "13_uji_semua_metrik.csv"),
+        "pengganggu": _csv(root, "14_faktor_pengganggu.csv"),
+        "urutan": _csv(root, "14a_urutan_perekaman.csv"),
+        "efek_urutan": _csv(root, "14b_efek_urutan.csv"),
+        "sensitivitas": _csv(root, "15_sensitivitas.csv"),
+        "peringkat": _csv(root, "16_peringkat_konfigurasi.csv", index_col=0),
+        "vs_terbaik": _csv(root, "16b_uji_vs_terbaik.csv"),
+        "gambar": root / "gambar",
+        "root": root,
+    }
+    return out
 
-    def find(prefix, suffix):
-        hits = [p for p in csvs if p.name.startswith(prefix) and p.name.endswith(suffix)]
-        return str(hits[0]) if hits else None
 
+def load_frames(root: Path) -> pd.DataFrame:
+    p = root / "dashboard_frame.csv.gz"
+    return pd.read_csv(p) if p.exists() else pd.DataFrame()
+
+
+# ------------------------------------------------------------------ statistik
+def pivot(sesi: pd.DataFrame, metrik: str, cols=None) -> pd.DataFrame:
+    """Baris = peserta, kolom = konfigurasi (hanya peserta lengkap)."""
+    pv = sesi.pivot_table(index="participant", columns="konfigurasi", values=metrik, observed=True)
+    pv = pv[[c for c in (cols or KONFIG) if c in pv.columns]]
+    return pv.dropna()
+
+
+def bootstrap_ci(x, n_boot=5000, seed=0, alpha=0.05):
+    x = np.asarray(x, float)
+    x = x[np.isfinite(x)]
+    if len(x) < 2:
+        return np.nan, np.nan
+    rng = np.random.default_rng(seed)
+    m = rng.choice(x, (n_boot, len(x))).mean(axis=1)
+    lo, hi = np.percentile(m, [100 * alpha / 2, 100 * (1 - alpha / 2)])
+    return float(lo), float(hi)
+
+
+def describe(sesi: pd.DataFrame, metrik: str) -> pd.DataFrame:
     rows = []
-    for ev_path in sorted(p for p in csvs if p.name.startswith("test-evaluation_") and p.name.endswith("_ridge.csv")):
-        ev = pd.read_csv(ev_path, low_memory=False)
-        s = ev[ev["record_type"] == "summary"].iloc[0]
-        t = ev.loc[ev["record_type"] == "frame", "timestamp_ms"].astype(float)
-        sid, cal_sid = s["test_session_id"], s["paired_calibration_session_id"]
-        w, h = _num(s.get("track_settings_video_w")), _num(s.get("track_settings_video_h"))
-        rows.append({
-            "session": sid,
-            "participant": s.get("participant_id"),
-            "pose": s.get("pose_condition", "netral"),
-            "camera": s.get("camera_type") if isinstance(s.get("camera_type"), str) else "tidak diketahui",
-            "camera_label": s.get("camera_label"),
-            "res_w": w, "res_h": h,
-            "resolution": f"{int(w)}×{int(h)}" if np.isfinite(w) and np.isfinite(h) else "?",
-            "fps_requested": _num(s.get("requested_frame_rate_fps")),
-            "fps_settings": _num(s.get("track_settings_frame_rate_fps")),
-            "distance_condition_cm": _num(s.get("viewing_distance_condition_cm")),
-            "distance_recorded_cm": _num(s.get("actual_viewing_distance_cm")),
-            "t_min": t.min(), "t_max": t.max(),
-            "path_test": find("test_", f"_{sid}.csv"),
-            "path_cal": find("calibration_", f"_{cal_sid}.csv"),
-            **{f"path_eval_{m}": find("test-evaluation_", f"_{sid}_{m}.csv") for m in MODELS},
-        })
+    for k in KONFIG:
+        x = sesi.loc[sesi["konfigurasi"] == k, metrik].dropna().to_numpy()
+        lo, hi = bootstrap_ci(x)
+        q1, q3 = np.percentile(x, [25, 75]) if len(x) else (np.nan, np.nan)
+        rows.append(dict(konfigurasi=k, kode=KODE_OF[k], kamera=k.rsplit(" ", 1)[0], resolusi=k.rsplit(" ", 1)[1],
+                         n=len(x), mean=x.mean(), sd=x.std(ddof=1), median=np.median(x), q1=q1, q3=q3,
+                         ci_lo=lo, ci_hi=hi, min=x.min(), max=x.max()))
     return pd.DataFrame(rows)
 
 
-def match_tobii(sessions: pd.DataFrame, tobii_meta: pd.DataFrame) -> pd.Series:
-    """Rekaman Tobii yang rentang waktunya mencakup seluruh sesi test grid."""
-    out = []
-    for _, s in sessions.iterrows():
-        m = tobii_meta[(tobii_meta["start_ms"] <= s["t_min"]) & (tobii_meta["end_ms"] >= s["t_max"])]
-        out.append(m["key"].iloc[0] if len(m) else None)
-    return pd.Series(out, index=sessions.index)
+def friedman(pv: pd.DataFrame) -> dict:
+    n, k = pv.shape
+    chi2, p = stats.friedmanchisquare(*[pv[c] for c in pv.columns])
+    return dict(chi2=float(chi2), df=k - 1, p=float(p), n=n, W=float(chi2 / (n * (k - 1))))
 
 
-# ------------------------------------------------------------------ sinkronisasi
-def _predict_full_stream(cal, test):
-    tr = gp.select_training_rows(cal)
-    X = gp.extract_features(tr).to_numpy()
-    Y = tr[gp.TARGET_NAMES].to_numpy(dtype=float)
-    te = test[gp.as_bool(test["face_valid"])].reset_index(drop=True)
-    Xt = gp.extract_features(te).to_numpy()
-    out = te[["timestamp_ms"]].copy()
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        for m in MODELS:
-            P = gp.build_model(m, PARAMS).fit(X, Y).predict(Xt)
-            out[f"py_{m}_x"], out[f"py_{m}_y"] = P[:, 0], P[:, 1]
-    return out
-
-
-def _xcorr(stream, tob):
-    t = stream["timestamp_ms"].to_numpy(float)
-    rows = []
-    for lag in LAGS_MS:
-        x, y, _ = sample_tobii(tob, t + lag)
-        ok = ~np.isnan(x)
-        row = {"lag_ms": int(lag)}
-        for m in MODELS:
-            if ok.sum() < 10:
-                row[m] = np.nan
-                continue
-            rx = np.corrcoef(stream[f"py_{m}_x"].to_numpy()[ok], x[ok])[0, 1]
-            ry = np.corrcoef(stream[f"py_{m}_y"].to_numpy()[ok], y[ok])[0, 1]
-            row[m] = (rx + ry) / 2
-        rows.append(row)
-    df = pd.DataFrame(rows)
-    df["rata2"] = df[MODELS].mean(axis=1)
-    return df
-
-
-def process_session(s: dict, tob: pd.DataFrame, tobii_meta_row: dict) -> dict:
-    """Bagian berat (dijalankan sekali per sesi): sinkronisasi + paired log + kualitas data."""
-    test = pd.read_csv(s["path_test"], low_memory=False)
-    cal = pd.read_csv(s["path_cal"], low_memory=False)
-
-    xc = _xcorr(_predict_full_stream(cal, test), tob)
-    offset = float(xc.loc[xc["rata2"].idxmax(), "lag_ms"]) if xc["rata2"].notna().any() else 0.0
-
-    # Paired log: frame test-evaluation untuk ketiga model
-    base = None
-    for m in MODELS:
-        e = pd.read_csv(s[f"path_eval_{m}"], low_memory=False)
-        e = e[e["record_type"] == "frame"]
-        cols = {"predicted_gaze_x": f"{m}_x", "predicted_gaze_y": f"{m}_y",
-                "filtered_gaze_x": f"{m}_filt_x", "filtered_gaze_y": f"{m}_filt_y"}
-        e = e[["frame_index", "timestamp_ms", "point_id", "target_x", "target_y", *cols]].rename(columns=cols)
-        base = e if base is None else base.merge(e.drop(columns=["timestamp_ms", "point_id", "target_x", "target_y"]),
-                                                 on="frame_index", how="outer")
-    base = base.sort_values("timestamp_ms").reset_index(drop=True)
-    t = base["timestamp_ms"].to_numpy(float)
-    base["tobii_x"], base["tobii_y"], base["tobii_eye_dist_cm"] = sample_tobii(tob, t)
-    base["tobii_al_x"], base["tobii_al_y"], _ = sample_tobii(tob, t + offset)
-
-    # Kualitas data webcam & Tobii selama test grid
-    tt = test[test["phase"] != "pre_onset"]
-    t0, t1 = tt["timestamp_ms"].min(), tt["timestamp_ms"].max()
-    dur_s = (t1 - t0) / 1000
-    valid = gp.as_bool(tt["face_valid"])
-    tob_win = tob[(tob["epoch_ms"] >= t0) & (tob["epoch_ms"] <= t1)]
-
-    def first(col):
-        return _num(test[col].iloc[0]) if col in test.columns else np.nan
-
-    quality = {
-        "coverage_pct": 100 * valid.mean(),
-        "effective_fps": valid.sum() / dur_s if dur_s > 0 else np.nan,
-        "fps_camera_measured": first("measured_delivered_frame_rate_fps"),
-        "fps_processed": first("measured_processed_frame_rate_fps"),
-        "video_w_actual": first("video_w"), "video_h_actual": first("video_h"),
-        "detection_ms_mean": tt["detection_ms"].mean() if "detection_ms" in tt else np.nan,
-        "tobii_valid_pct": 100 * tob_win["valid"].mean() if len(tob_win) else np.nan,
-        "tobii_hz": 1000 / np.median(np.diff(tob_win["epoch_ms"])) if len(tob_win) > 1 else np.nan,
-        "tobii_distance_cm": float(np.nanmedian(tob_win["eye_dist_cm"])) if len(tob_win) else np.nan,
-        "paired_pct": 100 * base["tobii_al_x"].notna().mean(),
-        "time_offset_ms": offset,
-        "tobii_val_accuracy_deg": _num(tobii_meta_row.get("tobii_val_accuracy_deg")),
-    }
-    return {
-        "paired": base,
-        "xcorr": xc,
-        "setup_csv": gp.physical_setup(test),
-        "quality": quality,
-        "tobii_window": tob_win[["epoch_ms", "gx", "gy", "valid"]].reset_index(drop=True),
-    }
-
-
-# ------------------------------------------------------------------ metrik
-def setup_for(result: dict, distance_source: str) -> dict:
-    """distance_source: 'tobii' = jarak terukur Tobii, 'website' = jarak dicatat website."""
-    setup = dict(result["setup_csv"])
-    d_tobii = result["quality"]["tobii_distance_cm"]
-    if distance_source == "tobii" and np.isfinite(d_tobii):
-        setup["distance_cm"] = d_tobii
-    return setup
-
-
-def _errors(p, setup, ref_cols, pred_cols):
-    ok = p[list(ref_cols) + list(pred_cols)].notna().all(axis=1)
-    q = p[ok]
-    if q.empty:
-        return None
-    ref, pred = q[list(ref_cols)].to_numpy(float), q[list(pred_cols)].to_numpy(float)
-    scale = np.array([setup["width_cm"], setup["height_cm"]])
-    err_cm = (pred - ref) * scale
-    deg = gp.angular_error_deg(ref, pred, setup)
-    per_point = pd.Series(deg, index=q.index).groupby(q["point_id"]).mean()
-    return {
-        "n_frame": int(ok.sum()),
-        "deg": float(per_point.mean()),          # rata-rata per titik (tiap titik berbobot sama)
-        "deg_frame": float(deg.mean()),
-        "deg_sd_titik": float(per_point.std(ddof=1)) if len(per_point) > 1 else np.nan,
-        "mee_cm": float(np.hypot(err_cm[:, 0], err_cm[:, 1]).mean()),
-        "mae_x_cm": float(np.abs(err_cm[:, 0]).mean()), "mae_y_cm": float(np.abs(err_cm[:, 1]).mean()),
-        "rmse_x_cm": float(np.sqrt((err_cm[:, 0] ** 2).mean())), "rmse_y_cm": float(np.sqrt((err_cm[:, 1] ** 2).mean())),
-    }
-
-
-def session_metrics(result: dict, setup: dict, model: str, filtered: bool) -> dict:
-    p = result["paired"]
-    suf = "_filt" if filtered else ""
-    pred = (f"{model}{suf}_x", f"{model}{suf}_y")
-    vs_tobii = _errors(p, setup, ("tobii_al_x", "tobii_al_y"), pred) or {}
-    vs_target = _errors(p, setup, ("target_x", "target_y"), pred) or {}
-    tobii_target = _errors(p, setup, ("target_x", "target_y"), ("tobii_x", "tobii_y")) or {}
-    out = {f"tobii_{k}": v for k, v in vs_tobii.items()}
-    out.update({f"target_{k}": v for k, v in vs_target.items()})
-    out["tobii_vs_target_deg"] = tobii_target.get("deg", np.nan)
-    out["distance_used_cm"] = setup["distance_cm"]
-    return out
-
-
-def per_point_table(result: dict, setup: dict, model: str, filtered: bool) -> pd.DataFrame:
-    p = result["paired"]
-    suf = "_filt" if filtered else ""
-    g = p.groupby("point_id")
-    df = g[["target_x", "target_y"]].first()
-    df[["tobii_x", "tobii_y"]] = g[["tobii_x", "tobii_y"]].mean()
-    df[["webcam_x", "webcam_y"]] = g[[f"{model}{suf}_x", f"{model}{suf}_y"]].mean().to_numpy()
-    rows = []
-    for pid, q in g:
-        e1 = _errors(q, setup, ("tobii_al_x", "tobii_al_y"), (f"{model}{suf}_x", f"{model}{suf}_y"))
-        e2 = _errors(q, setup, ("target_x", "target_y"), ("tobii_x", "tobii_y"))
-        rows.append({"point_id": pid, "webcam_vs_tobii_deg": e1["deg"] if e1 else np.nan,
-                     "tobii_vs_target_deg": e2["deg"] if e2 else np.nan})
-    return df.join(pd.DataFrame(rows).set_index("point_id")).reset_index()
-
-
-# ------------------------------------------------------------------ rekomendasi
-def _holm(pvals):
+def holm(pvals) -> np.ndarray:
     p = np.asarray(pvals, float)
     order = np.argsort(p)
     adj = np.empty_like(p)
@@ -318,65 +166,61 @@ def _holm(pvals):
     return adj
 
 
-def recommend(table: pd.DataFrame, alpha: float = 0.05) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """
-    table: satu baris per sesi dengan kolom participant, camera, resolution, res_w, res_h,
-           distance_condition_cm, deg (metrik utama), mee_cm, coverage_pct.
-    Aturan (disepakati sebelum ambil data):
-      1. Error sudut rata-rata terkecil = kandidat.
-      2. Konfigurasi yang tidak berbeda signifikan dari kandidat dianggap setara;
-         di antara yang setara pilih coverage tertinggi.
-      3. Jika masih setara, pilih piksel paling sedikit (lebih ringan diproses).
-    Return (tabel rekomendasi per kamera, tabel uji statistik per kamera).
-    """
-    rec_rows, stat_rows = [], []
-    t = table.copy()
-    t["config"] = t["resolution"] + " · " + t["distance_condition_cm"].map(lambda v: f"{v:.0f} cm" if np.isfinite(v) else "? cm")
-    t["pixels"] = t["res_w"] * t["res_h"]
-    for cam, g in t.groupby("camera"):
-        agg = (g.groupby("config")
-               .agg(deg=("deg", "mean"), deg_sd=("deg", "std"), mee_cm=("mee_cm", "mean"),
-                    coverage_pct=("coverage_pct", "mean"), pixels=("pixels", "first"),
-                    n_peserta=("participant", "nunique"))
-               .reset_index())
-        best = agg.loc[agg["deg"].idxmin(), "config"]
-        piv = g.pivot_table(index="participant", columns="config", values="deg").dropna()
-        n, k = piv.shape
-        tied = {best}
-        if n >= 3 and k >= 2:
-            from scipy.stats import friedmanchisquare, wilcoxon
-            p_fried = friedmanchisquare(*[piv[c] for c in piv.columns]).pvalue if k >= 3 else np.nan
-            others = [c for c in piv.columns if c != best]
-            if k >= 3 and p_fried >= alpha:
-                tied = set(piv.columns)
-                basis = f"Friedman tidak signifikan (p = {p_fried:.3f}): semua konfigurasi setara"
-            else:
-                raw = []
-                for c in others:
-                    try:
-                        raw.append(wilcoxon(piv[best], piv[c]).pvalue)
-                    except ValueError:
-                        raw.append(1.0)
-                adj = _holm(raw)
-                tied |= {c for c, pa in zip(others, adj) if pa >= alpha}
-                for c, pr, pa in zip(others, raw, adj):
-                    stat_rows.append({"kamera": cam, "dibanding": f"{best} vs {c}", "p_wilcoxon": pr, "p_holm": pa})
-                basis = (f"Friedman p = {p_fried:.3f}; " if k >= 3 else "") + \
-                        f"{len(tied) - 1} konfigurasi lain setara (Wilcoxon + Holm)"
-            stat_rows.append({"kamera": cam, "dibanding": "Friedman (semua konfigurasi)",
-                              "p_wilcoxon": np.nan, "p_holm": p_fried, "n_peserta": n})
-        else:
-            basis = f"Deskriptif: baru {n} peserta lengkap (uji statistik perlu ≥ 3)"
-        cand = agg[agg["config"].isin(tied)].sort_values(["coverage_pct", "pixels", "deg"],
-                                                         ascending=[False, True, True])
-        ch = cand.iloc[0]
-        rec_rows.append({
-            "Kamera": cam, "Rekomendasi": ch["config"], "Error (°)": ch["deg"], "SD (°)": ch["deg_sd"],
-            "MEE (cm)": ch["mee_cm"], "Coverage (%)": ch["coverage_pct"], "Peserta": int(ch["n_peserta"]),
-            "Error terkecil": best, "Dasar keputusan": basis,
-        })
-    rec = pd.DataFrame(rec_rows)
-    for c in ["Error (°)", "SD (°)", "MEE (cm)", "Coverage (%)"]:
-        if c in rec:
-            rec[c] = pd.to_numeric(rec[c], errors="coerce")
-    return rec, pd.DataFrame(stat_rows)
+def wilcoxon_pair(a, b) -> dict:
+    """Wilcoxon signed-rank untuk d = a − b, rank-biserial r (negatif = a lebih kecil)."""
+    d = np.asarray(a, float) - np.asarray(b, float)
+    d = d[np.isfinite(d)]
+    res = stats.wilcoxon(d)
+    nz = d[d != 0]
+    ranks = stats.rankdata(np.abs(nz))
+    wp, wm = ranks[nz > 0].sum(), ranks[nz < 0].sum()
+    lo, hi = bootstrap_ci(d)
+    return dict(selisih=float(d.mean()), selisih_median=float(np.median(d)), ci_lo=lo, ci_hi=hi,
+                W=float(res.statistic), p=float(res.pvalue), r=float((wp - wm) / (wp + wm)) if wp + wm else 0.0,
+                a_lebih_kecil=int((d < 0).sum()), n=len(d))
+
+
+def pairwise(pv: pd.DataFrame, pairs) -> pd.DataFrame:
+    rows = [dict(A=a, B=b, **wilcoxon_pair(pv[a], pv[b])) for a, b in pairs]
+    df = pd.DataFrame(rows)
+    if len(df):
+        df["p_holm"] = holm(df["p"])
+        df["signifikan"] = df["p_holm"] < 0.05
+    return df
+
+
+def all_pairs(pv: pd.DataFrame) -> pd.DataFrame:
+    return pairwise(pv, list(combinations(pv.columns, 2)))
+
+
+def shapiro_all(sesi: pd.DataFrame, metrik: str) -> pd.DataFrame:
+    rows = []
+    for k in KONFIG:
+        x = sesi.loc[sesi["konfigurasi"] == k, metrik].dropna()
+        w, p = stats.shapiro(x)
+        rows.append(dict(konfigurasi=LABEL[k], W=w, p=p, normal=p >= 0.05))
+    return pd.DataFrame(rows)
+
+
+def per_point_summary(titik: pd.DataFrame) -> pd.DataFrame:
+    t = titik.copy()
+    t["tx"], t["ty"] = t["target_x"].round(2), t["target_y"].round(2)
+    return (t.groupby(["konfigurasi", "point_id"])
+            .agg(target_x=("tx", "first"), target_y=("ty", "first"),
+                 ref_x=("ref_x", "mean"), ref_y=("ref_y", "mean"),
+                 svr_x=("svr_x", "mean"), svr_y=("svr_y", "mean"),
+                 MAngE_deg=("MAngE_deg", "mean"), sd=("MAngE_deg", "std"), n=("participant", "nunique"))
+            .reset_index())
+
+
+# ------------------------------------------------------------------ format angka (gaya Indonesia)
+def fmt(v, nd=2) -> str:
+    if v is None or (isinstance(v, float) and not np.isfinite(v)):
+        return "–"
+    return f"{v:,.{nd}f}".replace(",", "_").replace(".", ",").replace("_", ".")
+
+
+def fmt_p(p) -> str:
+    if p is None or not np.isfinite(p):
+        return "–"
+    return "< 0,001" if p < 0.001 else fmt(p, 3)

@@ -32,7 +32,7 @@ REQUIRED = ["dashboard_sesi.csv", "dashboard_manifest.json"]
 
 # ------------------------------------------------------------------ konfigurasi
 KODE = ["K1", "K2", "K3", "K4", "K5", "K6"]
-KAMERA = ["Laptop", "Brio 100", "Brio 4K"]
+KAMERA = ["Laptop ASUS", "Brio 100", "Brio 4K"]
 RESOLUSI = ["720p", "1080p"]
 KONFIG = [f"{k} {r}" for k in KAMERA for r in RESOLUSI]
 KODE_OF = dict(zip(KONFIG, KODE))
@@ -42,7 +42,7 @@ LABEL = {k: f"{KODE_OF[k]} · {k}" for k in KONFIG}
 # Warna = identitas kamera (3 slot pertama palet kategorikal, lolos uji CVD semua pasangan).
 # 1080p = warna penuh, 720p = warna yang sama dengan arsiran (tekstur), jadi resolusi
 # tidak dibedakan oleh warna saja.
-CAM_COLOR = {"Laptop": "#00b894", "Brio 100": "#257de0", "Brio 4K": "#f47230"}
+CAM_COLOR = {"Laptop ASUS": "#00b894", "Brio 100": "#257de0", "Brio 4K": "#f47230"}
 RES_PATTERN = {"720p": "/", "1080p": ""}
 
 METRIK = {

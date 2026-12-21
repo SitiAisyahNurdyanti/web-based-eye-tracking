@@ -208,7 +208,7 @@ def page_ringkasan():
     setara = pk[pk["status"].str.startswith("setara")]["kode"].tolist()
     lebih_buruk = pk[pk["status"].str.startswith("lebih buruk")]["kode"].tolist()
 
-    b100, b4k, bb = avg.loc["Brio 100 − Laptop"], avg.loc["Brio 4K − Laptop"], avg.loc["Brio 4K − Brio 100"]
+    b100, b4k, bb = avg.loc["Brio 100 − Laptop ASUS"], avg.loc["Brio 4K − Laptop ASUS"], avg.loc["Brio 4K − Brio 100"]
     sel_lo = min(abs(b100["selisih_rata2"]), abs(b4k["selisih_rata2"]))
     sel_hi = max(abs(b100["selisih_rata2"]), abs(b4k["selisih_rata2"]))
     b4k_res = rm2_cam[rm2_cam["pasangan"].str.startswith("Brio 4K")].iloc[0]
@@ -220,8 +220,8 @@ def page_ringkasan():
   <span class="label">RM1 · Pengaruh jenis kamera</span>
   <span class="judul">{"Jenis kamera berpengaruh nyata" if kamera_ok else "Jenis kamera tidak berpengaruh nyata"}</span>
   <span class="angka">{fmt(sel_lo, 1)}–{fmt(sel_hi, 1)}°</span>
-  <span class="ket">error lebih kecil dengan Brio dibanding laptop</span>
-  <p>Kamera eksternal <b>Brio 100</b> dan <b>Brio 4K</b> sama-sama lebih akurat daripada kamera bawaan laptop.
+  <span class="ket">error lebih kecil dengan Brio dibanding laptop ASUS</span>
+  <p>Kamera eksternal <b>Brio 100</b> dan <b>Brio 4K</b> sama-sama lebih akurat daripada kamera bawaan laptop ASUS.
   Di antara kedua Brio sendiri, perbedaannya tidak nyata.</p>
   <p class="kesimpulan">Menggunakan webcam eksternal memberi peningkatan akurasi yang jelas.</p>
 </div>
@@ -240,7 +240,7 @@ def page_ringkasan():
   <span class="angka">{fmt(best['mean'])}°</span>
   <span class="ket">error rata-rata terkecil dari 6 konfigurasi</span>
   <p>Konfigurasi ini paling akurat dan tetap terbaik di semua {n_sv} versi analisis. Namun hasilnya setara dengan
-  konfigurasi Brio lainnya ({', '.join(setara)}); yang jelas tertinggal hanya kamera laptop ({', '.join(lebih_buruk)}).</p>
+  konfigurasi Brio lainnya ({', '.join(setara)}); yang jelas tertinggal hanya kamera laptop ASUS ({', '.join(lebih_buruk)}).</p>
   <p class="kesimpulan">Rekomendasi: Brio 4K 1080p, atau Brio lain bila tidak tersedia.</p>
 </div>
 </div>""", unsafe_allow_html=True)
@@ -249,7 +249,7 @@ def page_ringkasan():
         st.markdown(f"""
 | | Hasil uji |
 |---|---|
-| **RM1** | Brio 100 − Laptop {fmt(b100['selisih_rata2'])}° (p Holm {fmt_p(b100['p_holm'])}); Brio 4K − Laptop {fmt(b4k['selisih_rata2'])}° (p Holm {fmt_p(b4k['p_holm'])}); Brio 4K − Brio 100 {fmt(bb['selisih_rata2'])}° (p Holm {fmt_p(bb['p_holm'])}). ART ANOVA kamera F = {fmt(art.loc['kamera', 'F'])}, p {fmt_p(art.loc['kamera', 'p'])} |
+| **RM1** | Brio 100 − Laptop ASUS {fmt(b100['selisih_rata2'])}° (p Holm {fmt_p(b100['p_holm'])}); Brio 4K − Laptop ASUS {fmt(b4k['selisih_rata2'])}° (p Holm {fmt_p(b4k['p_holm'])}); Brio 4K − Brio 100 {fmt(bb['selisih_rata2'])}° (p Holm {fmt_p(bb['p_holm'])}). ART ANOVA kamera F = {fmt(art.loc['kamera', 'F'])}, p {fmt_p(art.loc['kamera', 'p'])} |
 | **RM2** | 1080p − 720p (rata-rata 3 kamera) {fmt(rm2_avg['selisih_rata2'])}°, p = {fmt_p(rm2_avg['p'])}. Per kamera: {'; '.join(f"{r['pasangan'].split(' 1080p')[0]} {fmt(r['selisih_rata2'])}° (p Holm {fmt_p(r['p_holm'])})" for _, r in rm2_cam.iterrows())}. ART ANOVA resolusi p = {fmt_p(art.loc['resolusi', 'p'])}, interaksi p = {fmt_p(art.loc['kamera:resolusi', 'p'])} |
 | **RM3** | {best['kode']} signifikan lebih akurat daripada {', '.join(lebih_buruk)}; setara dengan {', '.join(setara)} (Wilcoxon + Holm) |
 """)
@@ -257,7 +257,7 @@ def page_ringkasan():
     with st.expander("Cara membaca dashboard ini", icon=":material/help:"):
         st.markdown("""
 - **Angka lebih kecil = lebih akurat** untuk semua metrik error. Untuk *coverage*, lebih besar lebih baik.
-- **K1–K6** adalah kode konfigurasi: K1/K2 = Laptop 720p/1080p, K3/K4 = Brio 100, K5/K6 = Brio 4K.
+- **K1–K6** adalah kode konfigurasi: K1/K2 = Laptop ASUS 720p/1080p, K3/K4 = Brio 100, K5/K6 = Brio 4K.
 - **p < 0,05** berarti perbedaannya nyata (signifikan), bukan kebetulan. **p<sub>Holm</sub>** sudah dikoreksi karena
   banyak perbandingan dilakukan sekaligus.
 - Menu di samping: **Bandingkan konfigurasi** (antar-kamera, antar-resolusi, atau pilih sendiri),
@@ -586,7 +586,7 @@ def page_peserta():
     brio = int(cnt[[k for k in KONFIG if not k.startswith("Laptop")]].sum())
     st.info(f"**{LABEL[top]}** paling sering menjadi yang terbaik ({cnt[top]} dari {len(pv)} peserta). "
             f"Secara keseluruhan, konfigurasi **Brio** menjadi yang terbaik untuk **{brio} dari {len(pv)} peserta**, "
-            f"sedangkan kamera laptop hanya {len(pv) - brio}. Konfigurasi terbaik tidak sama untuk semua orang.",
+            f"sedangkan kamera laptop ASUS hanya {len(pv) - brio}. Konfigurasi terbaik tidak sama untuk semua orang.",
             icon=":material/person_search:")
 
     a, b = st.columns([3, 2])
@@ -702,15 +702,15 @@ def page_validitas():
               f"Hanya {fmt(buang, 2)}% frame yang dibuang karena wajah tidak terdeteksi. Wajah terdeteksi di "
               f"{fmt(s['coverage_pct'].mean(), 1)}% frame test."),
         kartu("Urutan perekaman", "Tidak memengaruhi hasil",
-              f"Laptop selalu direkam pertama; urutan Brio diselang-seling. Sesi Brio yang direkam lebih akhir tidak "
+              f"Laptop ASUS selalu direkam pertama; urutan Brio diselang-seling. Sesi Brio yang direkam lebih akhir tidak "
               f"lebih akurat (p = {fmt_p(p_urut)}).", p_urut >= 0.05),
         kartu("Ketahanan hasil", f"{best_kode()} tetap terbaik di {n_k6} dari {len(sv)} versi analisis",
               "Konfigurasi terbaik tidak berubah walaupun cara hitungnya diganti (model lain, median, filter, "
-              "acuan target, ukuran layar berbeda).", n_k6 == len(sv)),
+              "acuan target, atau tanpa peserta tertentu).", n_k6 == len(sv)),
     ]) + "</div>", unsafe_allow_html=True)
 
     with st.container(border=True):
-        st.markdown("**Analisis sensitivitas: MAngE tiap konfigurasi pada 10 cara hitung**")
+        st.markdown(f"**Analisis sensitivitas: MAngE tiap konfigurasi pada {len(sv)} cara hitung**")
         fig = go.Figure()
         for kode in KODE_OF.values():
             k = an.KONFIG_OF[kode]
